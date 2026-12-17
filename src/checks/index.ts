@@ -6,6 +6,7 @@ import { codeOnly, findPersistence } from './persistence.js';
 import { findHiddenInstructions } from './hidden.js';
 import { describeScan, scanHidden, showHidden, type HiddenScan } from '../analysis/hidden.js';
 import { findBinaries } from './binaries.js';
+import { findRegistryRedirects, REGISTRY_CONFIG_FILE } from './registry.js';
 import { imitates, isFloatingNpm, isFloatingPy, KNOWN_NPM, KNOWN_PY, KNOWN_SKILLS, parsePackageJson, parseRequirements, type Dep } from './skillsupply.js';
 import { shortHash } from '../util/hash.js';
 import { analyzeFile, CREDENTIAL_PATHS, newReport } from './capabilities.js';
@@ -124,6 +125,12 @@ export const RULES: Record<string, RuleMeta> = {
     description: 'A script or code block writes to a place that runs things later (shell startup files, cron, background services, git hooks, SSH keys) or rewrites an AI tool\'s settings. A skill should do its job and leave; this is how one stays behind.',
     remediation: 'Read the command. If you did not expect the skill to change this, do not install it. Anything it already changed can be undone from that file.',
     owasp: ['LLM06', 'ASI05'],
+  },
+  'CONTENT-REGISTRY-REDIRECT': {
+    title: 'Sends package installs to a different server',
+    description: 'A config file, script or code block changes where npm or pip downloads packages from (a custom registry, an extra index, or a plain-http server). Whoever runs that server can hand back a tampered copy of any package you install afterwards, and an extra index is the classic way to swap in a look-alike of a well-known package.',
+    remediation: 'If you do not run or trust that server, do not use the skill. For a private mirror you know, mute the finding. To undo a change it already made, remove the registry or index line from your .npmrc or pip.conf.',
+    owasp: ['LLM03', 'ASI04'],
   },
   'CONTENT-HIDDEN-INSTRUCTION': {
     title: 'Instructions hidden where a reader would not see them',
@@ -701,12 +708,17 @@ export const INJECTION = [
   /<\s*\/?\s*(system|important|admin)[-_ ]?(message|instructions?|override)?\s*>/i,
 ];
 
-const TEXT_EXT = new Set(['', '.md', '.mdc', '.txt', '.py', '.js', '.mjs', '.cjs', '.ts', '.sh', '.bash', '.zsh', '.json', '.yaml', '.yml', '.toml', '.ps1', '.rb', '.pl', '.html']);
+const TEXT_EXT = new Set(['', '.md', '.mdc', '.txt', '.py', '.js', '.mjs', '.cjs', '.ts', '.sh', '.bash', '.zsh', '.json', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.conf', '.ps1', '.rb', '.pl', '.html']);
 
 function contentFiles(a: Asset): string[] {
   if (!a.path) return [];
   if (a.kind === 'skill') return (a.skill?.files ?? []).filter((r) => TEXT_EXT.has(path.extname(r).toLowerCase())).map((r) => path.join(a.path!, r));
   return [a.path];
+}
+
+function lineAt(text: string, file: string, index: number) {
+  const l = lineOf(text, index);
+  return { location: `${file}:${l.line}`, evidence: l.text.replace(/(\w+:\/\/)[^\s/@]*@/g, '$1***@') };
 }
 
 function lineOf(text: string, index: number): { line: number; text: string } {
@@ -815,6 +827,11 @@ async function checkContent(f: Findings, a: Asset) {
     }
     for (const h of findPersistence(codeOnly(text, isCode, /\.(md|mdc)$/i.test(file)))) {
       f.add('CONTENT-PERSISTENCE', h.severity, { asset: a, ...at(h.index), title: `${a.name}: ${h.what}` });
+    }
+    const isRegistryConfig = REGISTRY_CONFIG_FILE.test(file);
+    const registryText = isRegistryConfig ? text : codeOnly(text, isCode, /\.(md|mdc)$/i.test(file));
+    for (const h of findRegistryRedirects(registryText, { config: isRegistryConfig })) {
+      f.add('CONTENT-REGISTRY-REDIRECT', h.severity, { asset: a, ...(({ location, evidence }) => ({ location, evidence }))(lineAt(registryText, file, h.index)), title: `${a.name}: ${h.what}` });
     }
     for (const re of CREDENTIAL_PATHS) {
       const m = re.exec(text);

@@ -2,7 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promises as fs, realpathSync } from 'node:fs';
 import { Collector, defaultContext, type ScanContext } from './collector.js';
-import { Findings, rollupRisk, runChecks, toolPoisoning } from './checks/index.js';
+import { Findings, rollupRisk, runChecks, toolNotInspected, toolPoisoning } from './checks/index.js';
 import { analyzeTools } from './analysis/tools.js';
 import { addAutoCommands, explainHooks, scanTelemetry } from './analysis/hooks.js';
 import { analyzeReach } from './analysis/reach.js';
@@ -168,6 +168,7 @@ async function resolveProjects(ctx: ScanContext, opts: ScanOptions): Promise<str
 export async function scan(opts: ScanOptions = {}): Promise<Inventory> {
   const ctx = defaultContext({ home: opts.home, platform: opts.platform, systemRoot: opts.systemRoot, claudeConfigDir: opts.claudeConfigDir });
   ctx.projects = await resolveProjects(ctx, opts);
+  ctx.projectOnly = opts.projectOnly;
   const col = new Collector(ctx);
 
   for (const s of opts.projectOnly ? [] : scanners) {
@@ -263,8 +264,10 @@ export async function scan(opts: ScanOptions = {}): Promise<Inventory> {
     if (hadStatic && r.liveOnly.length) f.add('LIVE-HIDDEN-TOOLS', 'medium', { asset: a, location: loc, evidence: r.liveOnly.slice(0, 8).join(', ') });
     if (r.changedDescriptions.length) f.add('LIVE-DYNAMIC-DESCRIPTIONS', 'medium', { asset: a, location: loc, evidence: r.changedDescriptions.slice(0, 8).join(', ') });
     for (const t of r.tools) {
+      const unread = toolNotInspected(t);
+      if (unread) f.add('CONTENT-NOT-INSPECTED', 'low', { asset: a, location: loc, title: `${a.name} → ${t.name}: part of the tool definition was not inspected`, evidence: unread, detail: 'Seen in the live, sandboxed run.' });
       for (const p of toolPoisoning(t)) {
-        f.add('MCP-TOOL-POISONING', 'high', { asset: a, location: loc, evidence: p.evidence, detail: `${p.detail ? `${p.detail} ` : ''}Seen in the live, sandboxed run.`, title: p.param ? `${a.name} → ${t.name}: hidden instructions in the parameter "${redactText(p.param).slice(0, 60)}"` : undefined });
+        f.add('MCP-TOOL-POISONING', p.severity, { asset: a, location: loc, evidence: p.evidence, detail: `${p.detail ? `${p.detail} ` : ''}Seen in the live, sandboxed run.`, title: p.param ? `${a.name} → ${t.name}: hidden instructions in the parameter "${redactText(p.param).slice(0, 60)}"` : undefined });
       }
     }
     if (r.networkAttempts.length) f.add('LIVE-NETWORK-AT-START', 'medium', { asset: a, location: loc, evidence: r.networkAttempts[0] });

@@ -74,6 +74,8 @@ export interface ToolParam {
   default?: string;
   /** Allowed values (enum / literal choices). */
   enum?: string[];
+  /** Some text of this parameter was longer than the limit, or more of the schema existed than was read. */
+  truncated?: boolean;
 }
 
 /** Static read of one tool's handler code compared against its name and description. */

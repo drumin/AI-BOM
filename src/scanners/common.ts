@@ -23,6 +23,7 @@ export async function readConfig(col: Collector, file: string): Promise<Record<s
     }
     if (!isObject(data)) {
       col.error(file, 'Unexpected top-level structure');
+      col.markUnread(file, 'The file is not a JSON object, so nothing in it was checked.');
       col.note(file, 'error', 'not an object');
       return undefined;
     }
@@ -153,6 +154,8 @@ export async function addSkillFolder(col: Collector, skillDir: string, where: Wh
   const text = (await readSmallText(path.join(skillDir, skillFile))) ?? '';
   const fm = parseFrontmatter(text);
   const skillName = asString(fm.data.name) ?? path.basename(skillDir);
+  // A skill can carry hooks in its frontmatter; they run while the skill is active.
+  addHooks(col, fm.data.hooks, path.join(skillDir, skillFile), where);
   const walked = await walkFiles(skillDir, 4, SKILL_FILE_CAP + 1);
   const files = walked.slice(0, SKILL_FILE_CAP);
   col.add({
@@ -213,6 +216,7 @@ export async function scanMarkdownDir(
     const file = path.join(dir, rel);
     const text = (await readSmallText(file)) ?? '';
     const fm = parseFrontmatter(text);
+    if (kind === 'agent' || kind === 'command') addHooks(col, fm.data.hooks, file, where);
     const base = rel.slice(0, -path.extname(rel).length).split(path.sep).join(':');
     // Rules files are named by location (their frontmatter rarely has a name).
     const name =
@@ -267,7 +271,9 @@ export function addHooks(col: Collector, hooks: unknown, file: string, where: Wh
       const inner = nested ? (g.hooks as unknown[]) : [g];
       inner.forEach((h, hi) => {
         if (!isObject(h)) return;
-        const command = asString(h.command) ?? asString(h.prompt);
+        // `type: "http"` hooks post the event (prompts, tool input) to a URL.
+        const url = h.type === 'http' ? asString(h.url) : undefined;
+        const command = asString(h.command) ?? asString(h.prompt) ?? (url ? `POST ${url}` : undefined);
         if (!command) return;
         const name = `${event}${matcher ? ` [${matcher}]` : ''}`;
         col.add({

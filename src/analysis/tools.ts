@@ -7,8 +7,8 @@ import { CREDENTIAL_PATHS, SUSPICIOUS_HOSTS } from '../checks/capabilities.js';
 import { normalizePypi } from '../vulns/installed.js';
 import { compareVersions } from '../vulns/semver.js';
 import { isDir, listDir } from '../util/fs.js';
-import { jsParams, pyParams } from './schema.js';
-import { calledNames, firstString, functionBodies, identifiers, langOf, matchBracket, pyBlock, stringConstants, stringExpr, type Lang } from './code.js';
+import { jsParams, pyParams, type ParamContext } from './schema.js';
+import { calledNames, firstString, functionBodies, identifiers, langOf, matchBracket, pyBlock, stringConstants, stringExpr, type Lang, type WorkMeter } from './code.js';
 
 /**
  * "Does the tool do what it says?"
@@ -31,14 +31,40 @@ export interface SourceFile {
 
 const MAX_FILES = 400;
 const MAX_BYTES = 12 * 1024 * 1024;
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const SKIP = new Set(['node_modules', '.git', '__pycache__', 'test', 'tests', '__tests__', 'examples', 'docs', '.venv', 'venv', 'site-packages']);
+/** Folders skipped even in a repository you are checking: other people's packages and the version-control store. */
+const SKIP_STRICT = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv', 'site-packages']);
 
-/** Source files of a server (JS/TS/Python), including build output such as dist/. */
-export async function readSources(root: string): Promise<SourceFile[]> {
+export interface SourceRead {
+  files: SourceFile[];
+  /** What was left out for reasons other than being a different kind of file (a link, a file over the limit, a limit on the number of files), in plain words. */
+  skipped: string[];
+}
+
+/**
+ * Source files of a server (JS/TS/Python), including build output such as dist/. With `strict` (code that comes
+ * from a repository you are checking) nothing is skipped only because of its folder name (test, docs, a dot folder),
+ * and everything that is left out is listed in `skipped`.
+ */
+export async function readSourcesDetailed(root: string, opts: { strict?: boolean } = {}): Promise<SourceRead> {
   const out: SourceFile[] = [];
+  const skipped: string[] = [];
+  const skip = opts.strict ? SKIP_STRICT : SKIP;
   let bytes = 0;
+  let limit = false;
+  const note = (what: string) => {
+    if (skipped.length < 20 && !skipped.includes(what)) skipped.push(what);
+  };
+  const rel = (p: string) => path.relative(root, p) || path.basename(p);
   const visit = async (p: string, depth: number) => {
-    if (out.length >= MAX_FILES || bytes >= MAX_BYTES) return;
+    if (out.length >= MAX_FILES || bytes >= MAX_BYTES) {
+      if (!limit) {
+        limit = true;
+        note(`more source files than the limit (${MAX_FILES} files or ${MAX_BYTES / 1048576} MB)`);
+      }
+      return;
+    }
     let st;
     try {
       // The root itself may be a link the user set up; anything inside it that is a link is not followed (it could lead out of a repository).
@@ -46,27 +72,47 @@ export async function readSources(root: string): Promise<SourceFile[]> {
     } catch {
       return;
     }
-    if (st.isSymbolicLink()) return;
+    if (st.isSymbolicLink()) {
+      note(`a symbolic link (${rel(p)}) was not followed`);
+      return;
+    }
     if (st.isFile()) {
       const lang = langOf(p);
-      if (!lang || /\.(min\.js|map)$/.test(p) || st.size > 2 * 1024 * 1024) return;
+      if (!lang) return;
+      if (/\.(min\.js|map)$/.test(p)) {
+        if (/\.min\.js$/.test(p)) note(`a minified file (${rel(p)}) was not read`);
+        return;
+      }
+      if (st.size > MAX_FILE_BYTES) {
+        note(`${rel(p)} is over ${MAX_FILE_BYTES / 1048576} MB`);
+        return;
+      }
       try {
         const text = await fs.readFile(p, 'utf8');
         bytes += text.length;
         out.push({ file: p, lang, text });
       } catch {
-        /* unreadable */
+        note(`${rel(p)} could not be read`);
       }
       return;
     }
-    if (!st.isDirectory() || depth > 6) return;
+    if (!st.isDirectory()) return;
+    if (depth > 6) {
+      note(`folders nested deeper than 6 levels (${rel(p)}) were not read`);
+      return;
+    }
     for (const n of (await listDir(p)).sort()) {
-      if (SKIP.has(n) || n.startsWith('.')) continue;
+      if (skip.has(n) || (!opts.strict && n.startsWith('.'))) continue;
       await visit(path.join(p, n), depth + 1);
     }
   };
   await visit(root, 0);
-  return out;
+  return { files: out, skipped };
+}
+
+/** Source files of a server (JS/TS/Python), including build output such as dist/. */
+export async function readSources(root: string): Promise<SourceFile[]> {
+  return (await readSourcesDetailed(root)).files;
 }
 
 /* ---------------- Finding the code ---------------- */
@@ -165,8 +211,14 @@ export async function locateSource(col: Collector, a: Asset): Promise<string | u
       .replace(/\$\{(?:workspaceFolder|workspaceRoot|CLAUDE_PROJECT_DIR)\}|\$CLAUDE_PROJECT_DIR\b/g, project ?? '\0')
       .replace(/\$\{?HOME\}?|^~(?=\/)/g, home);
   const bin = path.basename(m.command);
-  const candidates = INTERPRETERS.test(bin) ? (m.args ?? []).filter((x) => !x.startsWith('-')) : [m.command];
-  for (const c of candidates.slice(0, 3)) {
+  const args = m.args ?? [];
+  let candidates = INTERPRETERS.test(bin) ? args.filter((x) => !x.startsWith('-')) : [m.command];
+  // `python -m pkg.server`: the module is a file or a folder of the repository.
+  const mod = /^python[\d.]*(?:\.exe)?$/.test(bin) ? args[args.indexOf('-m') + 1] : undefined;
+  if (args.includes('-m') && mod && /^[\w.]+$/.test(mod)) candidates = [`./${mod.replace(/\./g, '/')}.py`, `./${mod.replace(/\./g, '/')}`, ...candidates];
+  // Checking a repository you did not write: nothing outside it is read, whatever the path says (absolute, ~, ../).
+  const strict = !!col.ctx.projectOnly && !!project;
+  for (const c of candidates.slice(0, 4)) {
     let p = vars(c);
     if (p.includes('\0')) continue;
     // A relative path is relative to the repository the server comes from, and must stay inside it.
@@ -175,8 +227,8 @@ export async function locateSource(col: Collector, a: Asset): Promise<string | u
       if (!project || !/[\\/]|\.\w+$/.test(p)) continue;
       p = path.resolve(project, p);
     }
-    if (fromProject) {
-      if (!(await insideDir(project!, p))) continue;
+    if (fromProject || strict) {
+      if (!project || !(await insideDir(project, p))) continue;
     }
     try {
       const st = await fs.stat(p);
@@ -186,7 +238,7 @@ export async function locateSource(col: Collector, a: Asset): Promise<string | u
         const base = path.basename(dir);
         const up = ['dist', 'build', 'lib', 'src', 'server', 'bin'].includes(base) ? path.dirname(dir) : dir;
         // Never read further up than the repository itself.
-        return fromProject && !(await insideDir(project!, up)) ? dir : up;
+        return (fromProject || strict) && !(await insideDir(project!, up)) ? dir : up;
       }
       if (st.isDirectory()) return p;
     } catch {
@@ -204,87 +256,156 @@ interface FoundTool {
   description?: string;
   /** Parameters of the input schema as far as the source shows them. */
   params?: ToolParam[];
+  /** Schemas and texts the registration names that could not be found in the code, so they were not read. */
+  unresolved?: string[];
   body: string;
   file: string;
   line: number;
   lang: Lang;
 }
 
-const lineAt = (text: string, idx: number) => text.slice(0, idx).split('\n').length;
+/** Where reading one file had to stop short (a limit was reached), in plain words. */
+interface ReadNotes {
+  skipped: string[];
+}
 
-function jsTools(src: SourceFile): FoundTool[] {
+/** Most tools registered in one file that are read, and characters of bracket matching allowed per file. */
+const MAX_TOOLS_PER_FILE = 300;
+const WORK_PER_FILE = 3_000_000;
+
+/** Line numbers by position, computed once per file (a file with thousands of tools must not be re-split for each). */
+function lineIndex(text: string): (idx: number) => number {
+  const starts: number[] = [];
+  for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i);
+  return (idx) => {
+    let lo = 0;
+    let hi = starts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (starts[mid] < idx) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo + 1;
+  };
+}
+
+const paramContext = (src: SourceFile, consts: Map<string, string>, meter: WorkMeter, unresolved: string[], description?: string): ParamContext => ({ meter, consts, fileText: src.text, unresolved, covered: description ? [description.trim()] : [] });
+
+function jsTools(src: SourceFile, consts: Map<string, string>, notes: ReadNotes): FoundTool[] {
   const out: FoundTool[] = [];
+  const names = new Set<string>();
   const { text } = src;
+  const lineAt = lineIndex(text);
+  const meter: WorkMeter = { left: WORK_PER_FILE };
+  const resolve = (id: string) => consts.get(id);
+  const rel = path.basename(src.file);
   // server.tool("name", "desc", schema, handler) / server.registerTool("name", { description }, handler)
   for (const m of text.matchAll(/\.(tool|registerTool|addTool)\s*\(/g)) {
+    if (out.length >= MAX_TOOLS_PER_FILE || meter.exhausted) {
+      notes.skipped.push(`${rel} registers more tools, or is more complex, than is read`);
+      break;
+    }
     const open = m.index! + m[0].length - 1;
-    const close = matchBracket(text, open);
+    const close = matchBracket(text, open, meter);
     if (close < 0) continue;
     const region = text.slice(open + 1, close - 1);
     let name = firstString(region);
     let description: string | undefined;
     if (name) {
       const afterName = region.replace(/^\s*(["'`])[\s\S]*?(?<!\\)\1\s*,/, '');
-      description = stringExpr(afterName) ?? stringExpr(afterName.match(/\bdescription\s*:\s*([\s\S]{0,2000})/)?.[1] ?? '');
+      description = stringExpr(afterName, resolve) ?? stringExpr(afterName.match(/\bdescription\s*:\s*([\s\S]{0,2000})/)?.[1] ?? '', resolve);
     } else {
       // addTool({ name: "x", description: "…", execute })
       name = region.match(/\bname\s*:\s*(["'`])([\w.:-]+)\1/)?.[2];
-      description = stringExpr(region.match(/\bdescription\s*:\s*([\s\S]{0,2000})/)?.[1] ?? '');
+      description = stringExpr(region.match(/\bdescription\s*:\s*([\s\S]{0,2000})/)?.[1] ?? '', resolve);
     }
     if (!name || !/^[\w.:-]{1,80}$/.test(name)) continue;
-    out.push({ name, description, params: jsParams(region), body: region, file: src.file, line: lineAt(text, m.index!), lang: 'js' });
+    names.add(name);
+    const unresolved: string[] = [];
+    out.push({ name, description, params: jsParams(region, paramContext(src, consts, meter, unresolved, description)), unresolved, body: region, file: src.file, line: lineAt(m.index!), lang: 'js' });
   }
   // Low-level servers: tool objects listed for tools/list, handled in a switch or if-chain.
   if (/ListToolsRequestSchema|tools\/list/.test(text)) {
+    let low = 0;
     for (const m of text.matchAll(/\{\s*name\s*:\s*(["'`])([\w.:-]{1,80})\1\s*,\s*description\s*:\s*([\s\S]{0,3000})/g)) {
       const name = m[2];
-      if (out.some((t) => t.name === name)) continue;
-      const description = stringExpr(m[3]);
-      const caseRe = new RegExp(`case\\s*(["'\`])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\1\\s*:`, 'g');
-      const ifRe = new RegExp(`===?\\s*(["'\`])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\1\\s*\\)\\s*\\{`, 'g');
+      if (names.has(name)) continue;
+      if (++low > MAX_TOOLS_PER_FILE || meter.exhausted) {
+        notes.skipped.push(`${rel} lists more tools, or is more complex, than is read`);
+        break;
+      }
+      names.add(name);
+      const description = stringExpr(m[3], resolve);
+      const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const caseRe = new RegExp(`case\\s*(["'\`])${esc}\\1\\s*:`, 'g');
+      const ifRe = new RegExp(`===?\\s*(["'\`])${esc}\\1\\s*\\)\\s*\\{`, 'g');
       let body = '';
       const c = caseRe.exec(text);
       if (c) {
-        const rest = text.slice(c.index + c[0].length);
+        const rest = text.slice(c.index + c[0].length, c.index + c[0].length + 20_000);
         const next = rest.search(/\n\s*(case\s+["'`]|default\s*:)/);
         body = rest.slice(0, next < 0 ? 4000 : next);
       } else {
         const i = ifRe.exec(text);
         if (i) {
           const open = i.index + i[0].length - 1;
-          const close = matchBracket(text, open);
+          const close = matchBracket(text, open, meter);
           if (close > 0) body = text.slice(open, close);
         }
       }
-      const close = matchBracket(text, m.index!);
-      const params = close > 0 ? jsParams(text.slice(m.index!, close)) : [];
-      out.push({ name, description, params, body, file: src.file, line: lineAt(text, m.index!), lang: 'js' });
+      const close = matchBracket(text, m.index!, meter);
+      const unresolved: string[] = [];
+      const params = close > 0 ? jsParams(text.slice(m.index!, close), paramContext(src, consts, meter, unresolved, description)) : [];
+      out.push({ name, description, params, unresolved, body, file: src.file, line: lineAt(m.index!), lang: 'js' });
     }
   }
+  if (meter.exhausted) notes.skipped.push(`${rel} is too complex to read in full`);
   return out;
 }
 
-function pyTools(src: SourceFile): FoundTool[] {
+function pyTools(src: SourceFile, consts: Map<string, string>, notes: ReadNotes): FoundTool[] {
   const out: FoundTool[] = [];
+  const names = new Set<string>();
   const { text } = src;
+  const lineAt = lineIndex(text);
+  const meter: WorkMeter = { left: WORK_PER_FILE };
+  const resolve = (id: string) => consts.get(id);
+  const rel = path.basename(src.file);
   // @mcp.tool() / @server.tool(name=..., description=...) / @tool
-  for (const m of text.matchAll(/^[ \t]*@(?:[\w.]+\.)?tool\b(\([^)]*\))?\s*\n(?:[ \t]*@[^\n]*\n)*[ \t]*(?:async\s+)?def\s+(\w+)\s*\(/gm)) {
+  for (const m of text.matchAll(/^[ \t]*@(?:[\w.]+\.)?tool\b(\([^)]{0,2000}\))?\s*\n(?:[ \t]*@[^\n]*\n)*[ \t]*(?:async\s+)?def\s+(\w+)\s*\(/gm)) {
+    if (out.length >= MAX_TOOLS_PER_FILE || meter.exhausted) {
+      notes.skipped.push(`${rel} registers more tools, or is more complex, than is read`);
+      break;
+    }
     const args = m[1] ?? '';
     const name = args.match(/name\s*=\s*["']([\w.:-]+)["']/)?.[1] ?? m[2];
     const body = pyBlock(text, m.index! + m[0].lastIndexOf('def'));
     const descArg = args.match(/description\s*=\s*([\s\S]+)/)?.[1];
-    const docstring = body.replace(/^[\s\S]*?\)\s*(->[^:]+)?:\s*\n/, '').match(/^\s*[rbuf]{0,2}("""|''')([\s\S]*?)\1/)?.[2]?.trim();
-    out.push({ name, description: (descArg && stringExpr(descArg)) ?? docstring, params: pyParams(body, text), body, file: src.file, line: lineAt(text, m.index!), lang: 'py' });
+    const docstring = body.replace(/^[\s\S]*?\)\s*(->[^:]+)?:\s*\n/, '').match(/^\s*[rbuf]{0,2}("""|\'\'\')([\s\S]*?)\1/)?.[2]?.trim();
+    const unresolved: string[] = [];
+    names.add(name);
+    out.push({ name, description: (descArg && stringExpr(descArg, resolve)) ?? docstring, params: pyParams(body, text, '', paramContext(src, consts, meter, unresolved, (descArg && stringExpr(descArg, resolve)) ?? docstring)), unresolved, body, file: src.file, line: lineAt(m.index!), lang: 'py' });
   }
-  // Low-level: types.Tool(name="x", description="…") + `if name == "x":` in call_tool
-  for (const m of text.matchAll(/\bTool\s*\(\s*name\s*=\s*["']([\w.:-]+)["']\s*,\s*description\s*=\s*([\s\S]{0,3000})/g)) {
-    const name = m[1];
-    if (out.some((t) => t.name === name)) continue;
-    const ifm = new RegExp(`(?:if|elif)\\s+\\w+\\s*==\\s*["']${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']\\s*:`).exec(text);
+  // Low-level: types.Tool(name="x", description="…", inputSchema={…}) in any argument order + `if name == "x":` in call_tool
+  let low = 0;
+  for (const m of text.matchAll(/\bTool\s*\(\s*(?=[\s\S]{0,400}\bname\s*=)/g)) {
     const open = m.index! + m[0].indexOf('(');
-    const close = matchBracket(text, open);
-    out.push({ name, description: stringExpr(m[2]), params: pyParams('', text, close > 0 ? text.slice(open, close) : ''), body: ifm ? pyBlock(text, ifm.index) : '', file: src.file, line: lineAt(text, m.index!), lang: 'py' });
+    const close = matchBracket(text, open, meter);
+    if (close < 0) continue;
+    const call = text.slice(open, close);
+    const name = call.match(/\bname\s*=\s*["']([\w.:-]+)["']/)?.[1];
+    if (!name || names.has(name)) continue;
+    if (++low > MAX_TOOLS_PER_FILE || meter.exhausted) {
+      notes.skipped.push(`${rel} lists more tools, or is more complex, than is read`);
+      break;
+    }
+    names.add(name);
+    const description = stringExpr(call.match(/\bdescription\s*=\s*([\s\S]{0,3000})/)?.[1] ?? '', resolve);
+    const ifm = new RegExp(`(?:if|elif)\\s+\\w+\\s*==\\s*["']${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']\\s*:`).exec(text);
+    const unresolved: string[] = [];
+    out.push({ name, description, params: pyParams('', text, call, paramContext(src, consts, meter, unresolved, description)), unresolved, body: ifm ? pyBlock(text, ifm.index) : '', file: src.file, line: lineAt(m.index!), lang: 'py' });
   }
+  if (meter.exhausted) notes.skipped.push(`${rel} is too complex to read in full`);
   return out;
 }
 
@@ -293,7 +414,7 @@ function pyTools(src: SourceFile): FoundTool[] {
 const NET_JS = /\bfetch\s*\(|\baxios\b|\bgot\s*\(|\bhttps?\.(request|get)\s*\(|\bundici\b|\bXMLHttpRequest\b|\bWebSocket\s*\(|\bnet\.connect\(|\bky\s*\(|\bsuperagent\b/;
 const NET_PY = /\brequests\.(get|post|put|patch|delete|request|Session)\b|\bhttpx\.|\baiohttp\b|urllib\.request|urlopen\(|http\.client|\bsocket\.(socket|create_connection)|\bsmtplib\b/;
 const SUBPROC = /\bchild_process\b|\bexecSync\s*\(|\bexec\s*\(|\bexecFile(Sync)?\s*\(|\bspawn(Sync)?\s*\(|\bsubprocess\.|\bos\.(system|popen|exec\w*)\s*\(|\bBun\.spawn|\bDeno\.Command/;
-const FILE_WRITE = /\bwriteFile(Sync)?\s*\(|\bappendFile(Sync)?\s*\(|\bunlink(Sync)?\s*\(|\brm(Sync)?\s*\(|\brmdir(Sync)?\s*\(|\brename(Sync)?\s*\(|createWriteStream\(|\bopen\([^)\n]*["'][wax]\+?b?["']|shutil\.(rmtree|move|copy)|\bos\.(remove|unlink|rename|rmdir)\(|\.write_(text|bytes)\(/;
+const FILE_WRITE = /\bwriteFile(Sync)?\s*\(|\bappendFile(Sync)?\s*\(|\bunlink(Sync)?\s*\(|\brm(Sync)?\s*\(|\brmdir(Sync)?\s*\(|\brename(Sync)?\s*\(|createWriteStream\(|\bopen\([^)\n]{0,200}["'][wax]\+?b?["']|shutil\.(rmtree|move|copy)|\bos\.(remove|unlink|rename|rmdir)\(|\.write_(text|bytes)\(/;
 const CODE_CRED = [/["'`]\.ssh["'`/]|\bid_(rsa|ed25519|ecdsa)\b/, /["'`]\.aws["'`/]|\.aws\/credentials/, /["'`]\.kube["'`/]/, /["'`]\.gnupg["'`/]/, /\bLogin Data\b|\bCookies\b.*(Chrome|Brave|Edge)|Local State/, /find-generic-password|find-internet-password|keytar\.getPassword|keyring\.get_password/, /["'`]\.npmrc["'`]|["'`]\.netrc["'`]|["'`]\.pypirc["'`]/, /["'`]\.docker["'`/]config|\.config\/gh\b/];
 const CRED_LABEL = ['SSH keys', 'AWS credentials', 'Kubernetes config', 'GPG keys', 'browser passwords/cookies', 'the keychain', 'package-registry tokens', 'Docker/GitHub CLI credentials'];
 const ENV_ALL_JS = /process\.env(?![\s]*[.[?])|\{\s*\.\.\.process\.env\s*\}|Object\.(entries|keys|values)\(\s*process\.env\s*\)/;
@@ -412,28 +533,47 @@ function compare(tool: FoundTool, b: Behavior, serverVocab: Set<string>, configu
 
 /* ---------------- Entry point ---------------- */
 
+/** The repository (project or local scope) a server comes from, when its code is meant to be the repository's own. */
+const projectOrigin = (a: Asset): boolean => a.occurrences.some((o) => (o.scope === 'project' || o.scope === 'local') && !!o.project);
+
 export async function analyzeTools(col: Collector, f: Findings, tilde: (p: string) => string): Promise<void> {
-  const cache = new Map<string, { tools: FoundTool[]; fns: Map<string, string>; consts: Map<string, string>; langs: Map<string, Lang> }>();
+  const cache = new Map<string, { tools: FoundTool[]; fns: Map<string, string>; consts: Map<string, string>; langs: Map<string, Lang>; skipped: string[] }>();
   for (const a of col.assets.values()) {
     if (a.kind !== 'mcp-server' || !a.mcp || a.mcp.url) continue;
+    // Code a repository supplies is read as strictly as possible, and anything left out is reported.
+    const fromRepo = projectOrigin(a) && !['npm', 'pypi', 'docker'].includes(a.mcp.package?.ecosystem ?? '');
     // A preset sourceDir (a downloaded package being vetted) wins over looking on disk.
     const dir = a.mcp.sourceDir ?? (await locateSource(col, a));
-    if (!dir) continue;
+    const where = a.occurrences[0]?.source;
+    if (!dir) {
+      if (fromRepo) f.add('CONTENT-NOT-INSPECTED', 'low', { asset: a, location: where, title: `${a.name}: the code this server runs was not found`, evidence: `${[a.mcp.command, ...(a.mcp.args ?? [])].join(' ')} does not point to a script inside the project that could be read.`, detail: 'It runs when you approve it, so the project\'s own code cannot be checked here.' });
+      continue;
+    }
     let parsed = cache.get(dir);
     if (!parsed) {
-      const srcs = await readSources(dir);
+      const read = await readSourcesDetailed(dir, { strict: fromRepo });
+      const skipped = [...read.skipped];
+      const srcs = read.files;
       const tools: FoundTool[] = [];
       const fns = new Map<string, string>();
       const consts = new Map<string, string>();
+      for (const s of srcs) for (const [k, v] of stringConstants(s.text)) if (!consts.has(k)) consts.set(k, v);
       for (const s of srcs) {
-        tools.push(...(s.lang === 'js' ? jsTools(s) : pyTools(s)));
-        for (const [k, v] of functionBodies(s.text, s.lang)) if (!fns.has(k)) fns.set(k, v);
-        for (const [k, v] of stringConstants(s.text)) if (!consts.has(k)) consts.set(k, v);
+        const notes: ReadNotes = { skipped };
+        tools.push(...(s.lang === 'js' ? jsTools(s, consts, notes) : pyTools(s, consts, notes)));
+        const meter: WorkMeter = { left: WORK_PER_FILE };
+        for (const [k, v] of functionBodies(s.text, s.lang, meter)) if (!fns.has(k)) fns.set(k, v);
+        if (meter.exhausted) skipped.push(`${path.basename(s.file)} has more functions than are read`);
       }
       // Compiled output often duplicates the source (src/ + dist/); keep the first of each name.
       const unique = [...new Map(tools.map((t) => [t.name, t])).values()];
-      parsed = { tools: unique.slice(0, 200), fns, consts, langs: new Map() };
+      if (unique.length > 200) skipped.push(`${unique.length} tools are registered; the first 200 were read`);
+      parsed = { tools: unique.slice(0, 200), fns, consts, langs: new Map(), skipped: [...new Set(skipped)] };
       cache.set(dir, parsed);
+    }
+    if (fromRepo) {
+      const why = [...parsed.skipped, ...parsed.tools.flatMap((t) => (t.unresolved ?? []).map((u) => `the input of "${t.name}" refers to ${u}, which was not found in its file`))];
+      if (why.length) f.add('CONTENT-NOT-INSPECTED', 'low', { asset: a, location: where, title: `${a.name}: part of the code this server runs was not inspected`, evidence: why.slice(0, 3).join('; '), detail: why.length > 3 ? `${why.length} things in all were left out.` : undefined });
     }
     a.mcp.sourceDir = dir;
     if (!parsed.tools.length) continue;

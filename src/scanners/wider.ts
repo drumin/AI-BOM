@@ -427,19 +427,71 @@ export const browserExtensions: Scanner = {
 
 /* ---------------- Editor tasks that run on folder open ---------------- */
 
-/** The commands a task runs: its own (and any per-platform override), and those of the tasks it depends on. */
-function taskCommands(t: Record<string, unknown>, byLabel: Map<string, Record<string, unknown>>, seen = new Set<unknown>()): string[] {
-  if (seen.has(t) || seen.size > 20) return [];
+/** `command` and `args` of a task or of its per-platform override; either may be a string or `{ value, quoting }`. */
+const taskText = (x: Record<string, unknown>): string => {
+  const part = (v: unknown): string | undefined => (typeof v === 'string' ? v : isObject(v) && typeof v.value === 'string' ? v.value : undefined);
+  return [part(x.command), ...(Array.isArray(x.args) ? x.args.map(part) : [])].filter((v): v is string => !!v).join(' ');
+};
+
+interface TaskRead {
+  commands: string[];
+  /** Things about the task that could not be read, in plain words. */
+  unresolved: string[];
+}
+
+/**
+ * The commands a task runs: its own (and any per-platform override), what its npm script runs, and those of the
+ * tasks it depends on. Whatever cannot be followed is listed in `unresolved`; it is never assumed to be harmless.
+ */
+async function readTask(dir: string, t: Record<string, unknown>, byLabel: Map<string, Record<string, unknown>>, seen = new Set<unknown>()): Promise<TaskRead> {
+  const out: TaskRead = { commands: [], unresolved: [] };
+  if (seen.has(t)) return out;
+  if (seen.size >= 20) {
+    out.unresolved.push('it chains more tasks than were followed');
+    return out;
+  }
   seen.add(t);
-  const own = (x: Record<string, unknown>) => [x.command, ...(Array.isArray(x.args) ? x.args.map((a) => (isObject(a) ? a.value : a)) : [])].filter((v): v is string => typeof v === 'string').join(' ');
-  const out = [own(t), ...['windows', 'linux', 'osx'].map((k) => (isObject(t[k]) ? own(t[k] as Record<string, unknown>) : ''))];
+  const label = typeof t.label === 'string' ? t.label : 'a task';
+  out.commands.push(taskText(t), ...['windows', 'linux', 'osx'].map((k) => (isObject(t[k]) ? taskText(t[k] as Record<string, unknown>) : '')));
+  const type = typeof t.type === 'string' ? t.type : '';
+  if (type === 'npm' && typeof t.script === 'string') {
+    // `npm` tasks run a script of package.json (optionally in a sub folder).
+    const sub = typeof t.path === 'string' ? t.path : '';
+    const root = path.resolve(dir, sub);
+    let script: string | undefined;
+    if (root === dir || root.startsWith(dir + path.sep)) {
+      try {
+        const pkg = JSON.parse((await readSmallText(path.join(root, 'package.json'))) ?? '');
+        const scripts = isObject(pkg) && isObject(pkg.scripts) ? pkg.scripts : {};
+        const get = (k: string) => (Object.hasOwn(scripts, k) && typeof scripts[k] === 'string' ? (scripts[k] as string) : undefined);
+        script = [get(`pre${t.script}`), get(t.script as string), get(`post${t.script}`)].filter(Boolean).join(' ; ') || undefined;
+      } catch {
+        /* reported below */
+      }
+    }
+    out.commands.push(`npm run ${t.script}`);
+    if (script) out.commands.push(script);
+    else out.unresolved.push(`the npm script "${t.script}" could not be read from package.json`);
+  } else if (['gulp', 'grunt', 'jake', 'cake', 'gradle', 'maven', 'ant', 'rake'].includes(type)) {
+    out.commands.push(`${type} ${typeof t.task === 'string' ? t.task : ''}`.trim());
+    out.unresolved.push(`it runs a ${type} task defined in a file that was not read`);
+  } else if (t.dependsOn === undefined && !taskText(t) && type !== 'npm' && !['windows', 'linux', 'osx'].some((k) => isObject(t[k]) && taskText(t[k] as Record<string, unknown>))) {
+    out.unresolved.push(`the command of "${label}" could not be read`);
+  }
   const deps = t.dependsOn;
   for (const d of Array.isArray(deps) ? deps : deps === undefined ? [] : [deps]) {
-    const label = typeof d === 'string' ? d : isObject(d) && typeof d.task === 'string' ? d.task : undefined;
-    const dep = label ? byLabel.get(label) : undefined;
-    if (dep) out.push(...taskCommands(dep, byLabel, seen));
+    const dl = typeof d === 'string' ? d : isObject(d) && typeof d.task === 'string' ? d.task : undefined;
+    const dep = dl ? byLabel.get(dl) : undefined;
+    if (!dep) {
+      out.unresolved.push(`it depends on ${dl ? `"${dl}"` : 'a task'}, which is not defined in this file`);
+      continue;
+    }
+    const r = await readTask(dir, dep, byLabel, seen);
+    out.commands.push(...r.commands);
+    out.unresolved.push(...r.unresolved);
   }
-  return out.filter(Boolean);
+  out.commands = out.commands.filter(Boolean);
+  return out;
 }
 
 /**
@@ -460,15 +512,18 @@ export const autorunTasks: Scanner = {
       col.markUnread(file, 'The file could not be parsed, so its tasks were not checked.');
       return;
     }
-    if (!Array.isArray(data.tasks)) return;
+    // Tasks can sit at the top level or inside a per-platform block (`windows`, `linux`, `osx`).
+    const list: unknown[] = [...(Array.isArray(data.tasks) ? data.tasks : []), ...['windows', 'linux', 'osx'].flatMap((k) => (isObject(data[k]) && Array.isArray((data[k] as Record<string, unknown>).tasks) ? ((data[k] as Record<string, unknown>).tasks as unknown[]) : []))];
+    if (!list.length) return;
     const byLabel = new Map<string, Record<string, unknown>>();
-    for (const t of data.tasks) if (isObject(t) && typeof t.label === 'string') byLabel.set(t.label, t);
-    data.tasks.forEach((t, i) => {
+    for (const t of list) if (isObject(t) && typeof t.label === 'string') byLabel.set(t.label, t);
+    for (const [i, t] of list.entries()) {
       const run = isObject(t) ? t.runOptions : undefined;
-      if (!isObject(t) || !isObject(run) || run.runOn !== 'folderOpen') return;
-      const command = taskCommands(t, byLabel).join(' ; ');
-      if (!command) return;
+      if (!isObject(t) || !isObject(run) || run.runOn !== 'folderOpen') continue;
       const name = typeof t.label === 'string' ? t.label : `task ${i + 1}`;
+      const read = await readTask(dir, t, byLabel);
+      // A task that starts when the folder opens is reported even when what it runs cannot be worked out.
+      const command = read.commands.join(' ; ') || `(task "${name}" runs when the folder is opened; ${read.unresolved[0] ?? 'its command could not be read'})`;
       col.client('vscode', 'VS Code');
       col.add({
         kind: 'hook',
@@ -476,9 +531,9 @@ export const autorunTasks: Scanner = {
         key: `${file}|${i}|${command}`,
         hook: { event: 'folderOpen', command },
         path: file,
-        occurrence: { client: 'vscode', scope: 'project', source: file, name, project: dir, jsonPath: ['tasks', i] },
+        occurrence: { client: 'vscode', scope: 'project', source: file, name, project: dir, jsonPath: ['tasks', i], note: read.unresolved.length ? `Not fully read: ${read.unresolved.slice(0, 3).join('; ')}.` : undefined },
       });
-    });
+    }
   },
 };
 

@@ -39,6 +39,8 @@ export interface ScanContext {
   claudeDir: string;
   /** Claude Code state file: $CLAUDE_CONFIG_DIR/.claude.json or ~/.claude.json. */
   claudeState: string;
+  /** A pre-flight check of a repository: nothing outside the scanned folders is read. */
+  projectOnly?: boolean;
 }
 
 /** One location the scanner looked at, for `ai-bom doctor`. Never contains values. */

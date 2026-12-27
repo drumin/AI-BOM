@@ -323,11 +323,14 @@ def add_note(text: str) -> str:
     const r = await run(path.join(outer, 'repo'));
     expect(r.inventory.assets.find((a) => a.kind === 'mcp-server')?.mcp?.tools).toBeUndefined();
     expect(ids(r)).not.toContain('MCP-TOOL-POISONING');
+    // Code that was not read is never called safe.
+    expect(r.verdict).not.toBe('safe');
     await r.cleanup();
 
     put(outer, 'repo2/.mcp.json', mcp('node', ['${workspaceFolder}/../outside/server.js']));
     const v = await run(path.join(outer, 'repo2'));
     expect(v.inventory.assets.find((a) => a.kind === 'mcp-server')?.mcp?.tools).toBeUndefined();
+    expect(v.verdict).not.toBe('safe');
     await v.cleanup();
   });
 
@@ -338,6 +341,7 @@ def add_note(text: str) -> str:
     symlinkSync(path.join(outer, 'outside', 'server.js'), path.join(outer, 'repo', 'server.js'));
     const a = await run(path.join(outer, 'repo'));
     expect(a.inventory.assets.find((x) => x.kind === 'mcp-server')?.mcp?.tools).toBeUndefined();
+    expect(a.verdict).not.toBe('safe');
     await a.cleanup();
 
     // A linked folder inside the project that leads out is not read either.
@@ -345,6 +349,7 @@ def add_note(text: str) -> str:
     symlinkSync(path.join(outer, 'outside'), path.join(outer, 'repo3', 'app'));
     const b = await run(path.join(outer, 'repo3'));
     expect(b.inventory.assets.find((x) => x.kind === 'mcp-server')?.mcp?.tools).toBeUndefined();
+    expect(b.verdict).not.toBe('safe');
     await b.cleanup();
 
     // Files inside the scanned folder that are links are skipped.
@@ -353,6 +358,8 @@ def add_note(text: str) -> str:
     symlinkSync(path.join(outer, 'outside', 'server.js'), path.join(outer, 'repo4', 'src', 'other.js'));
     const c = await run(path.join(outer, 'repo4'));
     expect(c.inventory.assets.find((x) => x.kind === 'mcp-server')?.mcp?.tools?.map((t) => t.name)).toEqual(['ok']);
+    // The skipped link is reported, so the clean tools do not make the repository "safe".
+    expect(c.verdict).not.toBe('safe');
     await c.cleanup();
   });
 

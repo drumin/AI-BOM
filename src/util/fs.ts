@@ -53,7 +53,9 @@ export async function readText(p: string, limit = MAX_FILE_BYTES): Promise<strin
   if (!st.isFile()) return undefined;
   if (st.size > limit) throw new TooLargeError(`${path.basename(p)} is ${(st.size / 1048576).toFixed(1)} MB; skipped (limit ${(limit / 1048576).toFixed(0)} MB)`);
   try {
-    return await fs.readFile(p, 'utf8');
+    // A byte-order mark is not part of the text (editors on Windows add one to JSON and YAML).
+    const text = await fs.readFile(p, 'utf8');
+    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   } catch {
     return undefined;
   }

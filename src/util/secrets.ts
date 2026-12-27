@@ -104,7 +104,7 @@ const indirect = (v: string) => /^[$<{*~./-]/.test(v) || /\$\(|\$\{|`/.test(v) |
 
 const ASSIGN = /(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]{2,60})=("[^"\n]{8,200}"|'[^'\n]{8,200}'|[^\s"'`;&|<>()\\]{8,200})/g;
 const BEARER = /\b(?:Bearer|Basic)\s+(["']?)([A-Za-z0-9._~+/=-]{20,})\1/g;
-const SECRET_FLAG = /(?<![A-Za-z0-9])--?[a-z][a-z0-9-]*?(?:token|secret|password|passwd|pwd|api-?key|access-?key)(?:=|\s+)("[^"\n]{8,200}"|'[^'\n]{8,200}'|[^\s"'`;&|<>()]{8,200})/gi;
+const SECRET_FLAG = /(?<![A-Za-z0-9])--?[a-z][a-z0-9-]{0,40}?(?:token|secret|password|passwd|pwd|api-?key|access-?key)(?:=|\s+)("[^"\n]{8,200}"|'[^'\n]{8,200}'|[^\s"'`;&|<>()]{8,200})/gi;
 const URL_PASSWORD = /\b[a-z][a-z0-9+.-]{1,12}:\/\/[^\s:@/'"]+:([^\s@/'"]{6,})@/gi;
 
 /** Credentials typed on a command line: `KEY=value`, `Authorization: Bearer …`, `--password …`, `https://user:pw@host`. */

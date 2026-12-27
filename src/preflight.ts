@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import type { Finding, Inventory } from './types.js';
 import { scan, type ScanOptions } from './scan.js';
-import { severityRank } from './checks/index.js';
+import { Findings, severityRank } from './checks/index.js';
 import { extractZip } from './pkgfetch.js';
 import { listDir } from './util/fs.js';
 
@@ -65,9 +65,10 @@ export function verdictOf(findings: Finding[]): Verdict {
 const KNOWN_SKILL_DIRS = /[\\/]\.(claude|agents|cursor|codex|gemini|github|opencode|kiro|roo|windsurf)[\\/]skills[\\/]/;
 const MAX_ZIP = 60 * 1024 * 1024;
 
-/** Folders holding a SKILL.md (this folder included), outside the usual skill locations. */
-async function findLooseSkills(root: string): Promise<string[]> {
+/** Folders holding a SKILL.md (this folder included), outside the usual skill locations, and the links that were not followed. */
+async function findLooseSkills(root: string): Promise<{ dirs: string[]; links: string[] }> {
   const out: string[] = [];
+  const links: string[] = [];
   let seen = 0;
   const visit = async (dir: string, depth: number) => {
     if (seen++ > 5000 || out.length >= 200) return;
@@ -78,11 +79,13 @@ async function findLooseSkills(root: string): Promise<string[]> {
       if (n.startsWith('.') || n === 'node_modules') continue;
       const sub = path.join(dir, n);
       // Directories only, and never through a symlink: a downloaded skill must not steer the scan elsewhere.
-      if ((await fs.lstat(sub).catch(() => undefined))?.isDirectory()) await visit(sub, depth + 1);
+      const st = await fs.lstat(sub).catch(() => undefined);
+      if (st?.isDirectory()) await visit(sub, depth + 1);
+      else if (st?.isSymbolicLink() && links.length < 20) links.push(sub);
     }
   };
   await visit(root, 0);
-  return out;
+  return { dirs: out, links };
 }
 
 /**
@@ -120,11 +123,16 @@ export async function preflight(target: string, opts: Partial<ScanOptions> = {})
     throw e;
   }
   try {
-    const loose = (await findLooseSkills(dir)).map((d) => ({ dir: d, project: dir }));
+    const found = await findLooseSkills(dir);
+    const loose = found.dirs.map((d) => ({ dir: d, project: dir }));
     const inventory = await scan({ ...opts, projects: [dir], projectOnly: true, keepHomePaths: true, extraSkillDirs: loose });
     // Paths inside the repository are shown relative to it.
     const rel = (p: string) => (p.startsWith(dir + path.sep) ? path.relative(dir, p) : p);
     for (const f of inventory.findings) if (f.location) f.location = rel(f.location);
+    // A link is never followed (it could lead anywhere), so what it points to was not checked.
+    const linked = new Findings();
+    for (const l of found.links) linked.add('CONTENT-NOT-INSPECTED', 'low', { location: rel(l), evidence: 'A symbolic link was not followed, so what it points to was not checked.' });
+    inventory.findings.push(...linked.list);
     const autorun: string[] = [];
     for (const a of inventory.assets) {
       for (const o of a.occurrences) {

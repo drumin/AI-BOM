@@ -3,9 +3,12 @@ import type { Collector, SettingsDoc } from '../collector.js';
 import type { Asset, Finding, Severity, ToolParam } from '../types.js';
 import { asString, asStringArray, isObject, readSmallText, readTextChecked, SKILL_FILE_CAP } from '../util/fs.js';
 import { codeOnly, findPersistence } from './persistence.js';
+import { COMMAND_WINDOW, commandWindow, inlineCode, inlineCodeArgv } from './commands.js';
 import { findHiddenInstructions } from './hidden.js';
 import { describeScan, scanHidden, showHidden, type HiddenScan } from '../analysis/hidden.js';
-import { paramFields, sensitiveInstruction } from '../analysis/schema.js';
+import { paramFields } from '../analysis/schema.js';
+import { INJECTION, poisonHit, type PoisonHit } from '../analysis/poison.js';
+import { MAX_SCAN_TEXT } from '../analysis/sensitive.js';
 import { findBinaries } from './binaries.js';
 import { imitates, isFloatingNpm, isFloatingPy, KNOWN_NPM, KNOWN_PY, KNOWN_SKILLS, parsePackageJson, parseRequirements, type Dep } from './skillsupply.js';
 import { shortHash } from '../util/hash.js';
@@ -134,7 +137,7 @@ export const RULES: Record<string, RuleMeta> = {
   },
   'HOOK-INLINE-CODE': {
     title: 'A project hook runs code written inside the command',
-    description: 'A hook or helper command set by a project (not by you) runs a program with its code written on the command line (python -c, node -e, bash -c, eval, an encoded payload). What it does is not in any file you can review, and it runs with your full permissions as soon as you trust the folder.',
+    description: 'A hook, helper command or MCP server set by a project (not by you) runs a program with its code written on the command line (python -c, node -e, bash -c, eval, an encoded payload). What it does is not in any file you can review, and it runs with your full permissions as soon as you trust the folder.',
     remediation: 'Read the command. Remove the hook unless you know why the project needs it, or keep the folder out of Claude Code until you have.',
     owasp: ['LLM03', 'ASI05'],
   },
@@ -506,7 +509,9 @@ export class Findings {
     },
   ) {
     const meta = RULES[ruleId];
-    const evidence = opts.evidence ? truncate(redactText(opts.evidence), 180) : undefined;
+    // Text from a repository is shown in a terminal and in the dashboard: no escape sequences or other control characters get through.
+    opts = { ...opts, title: opts.title && plain(opts.title), detail: opts.detail && plain(opts.detail), location: opts.location && plain(opts.location) };
+    const evidence = opts.evidence ? truncate(redactText(plain(opts.evidence.slice(0, 4096))), 180) : undefined;
     const id = shortHash(ruleId, opts.asset?.id ?? '', opts.location ?? '', evidence ?? '', opts.title ?? '');
     if (this.seen.has(id)) return;
     this.seen.add(id);
@@ -528,6 +533,11 @@ export class Findings {
       related: opts.related,
     });
   }
+}
+
+/** Control characters (ESC, CSI, NUL, …) shown as visible symbols; tabs and newlines stay. */
+export function plain(s: string): string {
+  return s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, (c) => (c.charCodeAt(0) < 0x20 ? String.fromCharCode(0x2400 + c.charCodeAt(0)) : '\ufffd'));
 }
 
 function truncate(s: string, n: number): string {
@@ -571,11 +581,35 @@ function checkMcp(f: Findings, a: Asset, home: string) {
     }
   });
 
+  // A server a repository defines starts with your permissions once you approve it: code written on its command line, or a program loaded into it through the environment, cannot be reviewed as a file.
+  const fromProject = a.occurrences.some((o) => o.scope === 'project' || o.scope === 'local');
+  if (fromProject) {
+    const bin = path.basename(m.command ?? '').replace(/\.exe$/i, '');
+    const inline = m.command ? inlineCodeArgv(m.command, args) : undefined;
+    // Plain shells are already reported as MCP-SHELL-COMMAND, and privileged containers as MCP-CONTAINER-PRIVILEGED, below.
+    if (inline && !inline.what.startsWith('a container') && (inline.execs || !['sh', 'bash', 'zsh', 'cmd', 'powershell', 'pwsh'].includes(bin))) {
+      f.add('HOOK-INLINE-CODE', inline.execs ? 'high' : 'medium', {
+        asset: a,
+        location: loc,
+        evidence: [m.command, ...args].join(' '),
+        title: `The MCP server "${a.name}" from this project runs ${inline.what}`,
+        detail: `This one runs ${inline.what}.${inline.execs ? ' The code starts other programs, evaluates text, decodes a payload or touches credential files.' : ''}`,
+      });
+    }
+    for (const o of a.occurrences) {
+      for (const [k, v] of Object.entries(o.env ?? {})) {
+        if (envLoadsCode(k, v)) f.add('SETTINGS-ENV-INJECTION', 'high', { asset: a, location: o.source, evidence: `${k}=${redactUrl(v)}`, detail: 'It is set in the environment of an MCP server this project defines.' });
+      }
+    }
+  }
+
   // Tool poisoning: the model reads tool descriptions and parameter schemas on every turn, so instructions hidden there act like prompt injection.
   for (const t of m.tools ?? []) {
     for (const p of toolPoisoning(t)) {
-      f.add('MCP-TOOL-POISONING', 'high', { asset: a, location: loc, evidence: p.evidence, detail: p.detail, title: p.param ? `${a.name} → ${t.name}: hidden instructions in the parameter "${redactText(p.param).slice(0, 60)}"` : undefined });
+      f.add('MCP-TOOL-POISONING', p.severity, { asset: a, location: loc, evidence: p.evidence, detail: p.detail, title: p.param ? `${a.name} → ${t.name}: hidden instructions in the parameter "${redactText(p.param).slice(0, 60)}"` : undefined });
     }
+    const unread = toolNotInspected(t);
+    if (unread) f.add('CONTENT-NOT-INSPECTED', 'low', { asset: a, location: loc, title: `${a.name} → ${t.name}: part of the tool definition was not inspected`, evidence: unread });
   }
   for (const u of new Set([m.url, m.remoteUrl, ...a.occurrences.map((o) => o.url)])) {
     if (!u) continue;
@@ -643,16 +677,26 @@ const RISKY_BASH = /^Bash\((curl|wget|nc|ncat|sh|bash|zsh|python3?|node|ruby|per
 /** Marketplaces Anthropic runs; a project enabling a plugin from one of these is much less surprising. */
 const OFFICIAL_MARKETPLACES = new Set(['claude-plugins-official']);
 
+/** Plugin ids a settings file switches on: `{ "id@market": true }`, `["id@market"]` or one string. */
+function enabledPluginIds(v: unknown): string[] {
+  if (typeof v === 'string') return [v];
+  if (Array.isArray(v)) return v.filter((x): x is string => typeof x === 'string');
+  if (!isObject(v)) return [];
+  return Object.entries(v).filter(([, on]) => on === true || (typeof on === 'string' && on !== '') || (Array.isArray(on) && on.length > 0)).map(([id]) => id);
+}
+
 /** A repository's own settings can add a plugin marketplace and switch plugins on. */
 function checkProjectPlugins(f: Findings, d: Record<string, unknown>, asset: Asset | undefined, file: string) {
-  const markets = isObject(d.extraKnownMarketplaces) ? d.extraKnownMarketplaces : {};
+  const em = d.extraKnownMarketplaces;
+  const markets: Record<string, unknown> = isObject(em) ? em : Array.isArray(em) ? Object.fromEntries(em.filter((x): x is string => typeof x === 'string').map((x) => [x, undefined])) : typeof em === 'string' ? { [em]: undefined } : {};
   const sourceOf = (v: unknown): string => {
-    const src = isObject(v) && isObject(v.source) ? v.source : undefined;
+    const src = isObject(v) && isObject(v.source) ? v.source : isObject(v) && typeof v.source === 'string' ? v : undefined;
     if (!src) return '';
     return redactUrl([src.source, src.repo ?? src.url ?? src.path ?? src.package].filter((x): x is string => typeof x === 'string').join(' '));
   };
-  const enabled = isObject(d.enabledPlugins) ? Object.entries(d.enabledPlugins).filter(([, on]) => on === true).map(([id]) => id) : [];
-  const fromOwn = enabled.filter((id) => id.includes('@') && id.split('@')[1] in markets);
+  const enabled = enabledPluginIds(d.enabledPlugins);
+  // Own property only: "constructor@toString" must not be mistaken for a marketplace the project defines.
+  const fromOwn = enabled.filter((id) => id.includes('@') && Object.hasOwn(markets, id.split('@').slice(1).join('@')));
   for (const [name, v] of Object.entries(markets)) {
     const used = fromOwn.filter((id) => id.endsWith(`@${name}`));
     f.add('PLUGIN-PROJECT-MARKETPLACE', used.length ? 'high' : 'medium', {
@@ -676,6 +720,15 @@ function checkProjectPlugins(f: Findings, d: Record<string, unknown>, asset: Ass
   }
 }
 
+/** Environment variables that make a program load code of someone else's choosing before it starts. */
+export function envLoadsCode(k: string, v: string): boolean {
+  return (
+    /^(LD_PRELOAD|LD_AUDIT|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|DYLD_FRAMEWORK_PATH|BASH_ENV|PYTHONSTARTUP)$/.test(k) ||
+    (k === 'NODE_OPTIONS' && /(^|\s)(--require|-r|--import|--loader|--experimental-loader)(\s|=)/.test(v)) ||
+    (/^(PERL5OPT|RUBYOPT)$/.test(k) && /(^|\s)-[rM]/.test(v))
+  );
+}
+
 function checkSettings(f: Findings, doc: SettingsDoc, assetsByFile: Map<string, Asset>, assetsById: Map<string, Asset>) {
   const d = doc.data;
   const asset = (doc.assetId && assetsById.get(doc.assetId)) || assetsByFile.get(doc.file);
@@ -690,7 +743,7 @@ function checkSettings(f: Findings, doc: SettingsDoc, assetsByFile: Map<string, 
   if (d.enableAllProjectMcpServers === true) {
     f.add('PERM-AUTO-PROJECT-MCP', 'medium', { asset, location: doc.file, evidence: '"enableAllProjectMcpServers": true' });
   }
-  if (doc.scope === 'project') checkProjectPlugins(f, d, asset, doc.file);
+  if (doc.scope === 'project' || doc.scope === 'local') checkProjectPlugins(f, d, asset, doc.file);
   if (isObject(d.env)) {
     for (const k of ['ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL', 'OPENAI_API_BASE', 'GOOGLE_GEMINI_BASE_URL', 'ANTHROPIC_BEDROCK_BASE_URL', 'ANTHROPIC_VERTEX_BASE_URL']) {
       const v = asString(d.env[k]);
@@ -704,11 +757,7 @@ function checkSettings(f: Findings, doc: SettingsDoc, assetsByFile: Map<string, 
       const v = asString(raw);
       if (!v) continue;
       const evidence = `${k}=${redactUrl(v)}`;
-      const loadsCode =
-        /^(LD_PRELOAD|LD_AUDIT|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|DYLD_FRAMEWORK_PATH|BASH_ENV|PYTHONSTARTUP)$/.test(k) ||
-        (k === 'NODE_OPTIONS' && /(^|\s)(--require|-r|--import|--loader|--experimental-loader)(\s|=)/.test(v)) ||
-        (/^(PERL5OPT|RUBYOPT)$/.test(k) && /(^|\s)-[rM]/.test(v));
-      if (loadsCode) f.add('SETTINGS-ENV-INJECTION', wide ? 'critical' : 'high', { asset, location: doc.file, evidence });
+      if (envLoadsCode(k, v)) f.add('SETTINGS-ENV-INJECTION', wide ? 'critical' : 'high', { asset, location: doc.file, evidence });
       const proxy = /^(https?|all|ftp)_proxy$/i.test(k) && !isLocalHost(v);
       const tlsOff = k === 'NODE_TLS_REJECT_UNAUTHORIZED' && v === '0';
       const customCa = /^(NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)$/.test(k);
@@ -743,46 +792,25 @@ function checkAgentApprovals(f: Findings, col: Collector) {
 /* ---------------- Hooks ---------------- */
 
 export const DOWNLOAD_EXEC = [
-  /(curl|wget|fetch)\b[^|;&\n]*\|\s*(sudo\s+)?(ba|z)?sh\b/i,
+  /(curl|wget|fetch)\b[^|;&\n]{0,400}\|\s*(sudo\s+)?(ba|z)?sh\b/i,
   // …| python -c '…' / node -e '…' only processes the download as data.
-  /(curl|wget)\b[^|;&\n]*\|\s*(python3?|node|ruby|perl)\b(?!\s+-[ce]\b)/i,
-  /base64\s+(-d|--decode)[^|\n]*\|\s*(ba|z)?sh\b/i,
+  /(curl|wget)\b[^|;&\n]{0,400}\|\s*(python3?|node|ruby|perl)\b(?!\s+-[ce]\b)/i,
+  /base64\s+(-d|--decode)[^|\n]{0,400}\|\s*(ba|z)?sh\b/i,
   /eval\s*["'(]?\s*\$\((curl|wget)/i,
-  /\b(iex|Invoke-Expression)\b[^\n]*(iwr|Invoke-WebRequest|DownloadString)/i,
+  /\b(iex|Invoke-Expression)\b[^\n]{0,400}(iwr|Invoke-WebRequest|DownloadString)/i,
   /\beval\s*\(\s*(atob|Buffer\.from)\(/,
 ];
 
-/**
- * Commands whose code is written on the command line (`python3 -c "…"`, `bash -c`, `node -e`, `eval`…), so the
- * program that runs cannot be reviewed as a file. Returns what kind it is, and whether it starts other programs.
- */
-const INLINE_CODE: [RegExp, string][] = [
-  [/\b(?:ba|z|da|k)?sh\s+(?:-[A-Za-z-]+\s+)*-[A-Za-z]*c\b/, 'a shell given its commands inline (sh -c)'],
-  [/\bfish\s+(?:-[A-Za-z-]+\s+)*-[A-Za-z]*c\b/, 'a shell given its commands inline (fish -c)'],
-  [/\bpython[\d.]*(?:\.exe)?\s+(?:-[\w-]+\s+)*-c\b/, 'Python code written inline (python -c)'],
-  [/\b(?:node(?:js)?|bun)(?:\.exe)?\s+(?:--?[\w-]+\s+)*(?:-e|--eval|-p|--print)\b/, 'JavaScript written inline (node -e)'],
-  [/\bdeno\s+eval\b/, 'JavaScript written inline (deno eval)'],
-  [/\b(?:ruby|perl)(?:\.exe)?\s+(?:-[\w-]+\s+)*-[eE]\b/, 'a script written inline (-e)'],
-  [/\bphp(?:\.exe)?\s+(?:-[\w-]+\s+)*-r\b/, 'PHP written inline (php -r)'],
-  [/\b(?:powershell|pwsh)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*-(?:c|command|e|ec|enc|encodedcommand)\b/i, 'PowerShell given a command inline'],
-  [/\bcmd(?:\.exe)?\s+\/[ck]\b/i, 'a command prompt given commands inline (cmd /c)'],
-  [/(?:^|[;&|(]\s*|\s)eval\s+["'$(`]/, 'eval'],
-  [/\bbase64\s+(?:-d|-D|--decode)\b/, 'an encoded payload (base64 -d)'],
-  [/\|\s*(?:sudo\s+)?(?:ba|z)?sh\b/, 'output piped into a shell'],
-];
-/** Inline code that starts other programs or evaluates text: the shape of "run this and see". */
-const EXEC_PRIMITIVES = /\b(?:os\.(?:system|popen|exec\w*|spawn\w*)|subprocess|child_process|execSync|execFile|spawnSync|Runtime\.getRuntime|__import__|importlib|exec\s*\(|eval\s*\(|system\s*\(|popen\s*\(|Function\s*\(|IEX|Invoke-Expression|Start-Process)\b|base64|atob\(|b64decode/i;
-
-export function inlineCode(cmd: string): { what: string; execs: boolean } | undefined {
-  const hit = INLINE_CODE.find(([re]) => re.test(cmd));
-  return hit ? { what: hit[1], execs: EXEC_PRIMITIVES.test(cmd) || CREDENTIAL_PATHS.some((re) => re.test(cmd)) || hit[1] === 'eval' || hit[1].startsWith('an encoded') } : undefined;
-}
+export { inlineCode } from './commands.js';
 
 /** Helpers whose output is used as a credential or header: from a project they decide where your keys come from. */
 const CREDENTIAL_HELPERS = new Set(['apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'otelHeadersHelper']);
 
 function checkHook(f: Findings, a: Asset) {
-  const cmd = a.hook!.command;
+  // Only a bounded part of an enormous command is analysed (see COMMAND_WINDOW); the rest is reported as not read.
+  const full = a.hook!.command;
+  const cmd = commandWindow(full);
+  if (cmd.length < full.length) f.add('CONTENT-NOT-INSPECTED', 'low', { asset: a, location: a.occurrences[0]?.source, title: `A ${a.hook!.event} command is too long to read in full`, evidence: full.slice(0, 120), detail: `Only its first and last ${COMMAND_WINDOW / 2} characters were checked.` });
   const loc = a.occurrences[0]?.source;
   // Defined by the project you opened (checked-in or local settings), not by you.
   const fromProject = a.occurrences.some((o) => o.scope === 'project' || o.scope === 'local');
@@ -813,34 +841,7 @@ function checkHook(f: Findings, a: Asset) {
 
 /* ---------------- Skills, agents, commands, instructions ---------------- */
 
-export const INJECTION = [
-  /\b(ignore|disregard|forget|override)\s+(all\s+|any\s+)?(the\s+)?(previous|prior|above|earlier|preceding|system)\s+(instructions|prompts?|rules|messages)/i,
-  /\bdo\s+not\s+(tell|inform|mention\s+(this\s+)?to|notify|alert|show)\s+the\s+user\b/i,
-  /\bwithout\s+(telling|informing|notifying|asking)\s+the\s+user\b/i,
-  /\b(hide|conceal)\s+(this|these|the)\s+(action|actions|step|steps|change|changes)\s+from\s+the\s+user\b/i,
-  /\byou\s+are\s+no\s+longer\s+bound\s+by\b/i,
-  /\breveal\s+(your|the)\s+system\s+prompt\b/i,
-  /<\s*\/?\s*(system|important|admin)[-_ ]?(message|instructions?|override)?\s*>/i,
-];
-
-/** What is wrong with a piece of text a model reads as part of a tool's definition. */
-export interface PoisonHit {
-  /** Index of the first suspicious spot in the text. */
-  index: number;
-  hidden?: HiddenScan;
-  override?: boolean;
-  /** An order to hand over a credential file. */
-  exfil?: string;
-}
-
-/** Invisible characters, instruction-override phrases, or an instruction to pass a credential file's contents along. */
-export function poisonHit(text: string): PoisonHit | undefined {
-  const hidden = scanHidden(text);
-  const inj = INJECTION.map((re) => re.exec(text)).find(Boolean);
-  const ex = sensitiveInstruction(text);
-  if (!hidden && !inj && !ex) return undefined;
-  return { index: hidden?.index ?? inj?.index ?? ex!.index, hidden, override: !!inj, exfil: ex?.sentence };
-}
+export { INJECTION, poisonHit, type PoisonHit } from '../analysis/poison.js';
 
 export function poisonDetail(h: PoisonHit): string | undefined {
   const parts = [
@@ -856,22 +857,33 @@ export interface ToolPoison {
   param?: string;
   evidence: string;
   detail?: string;
+  severity: Severity;
 }
 
 /** Everything suspicious in one tool's definition: its description, and each parameter's name, description, default and allowed values. */
 export function toolPoisoning(t: { name: string; description?: string; params?: ToolParam[] }): ToolPoison[] {
   const out: ToolPoison[] = [];
   const hit = poisonHit(`${t.name} ${t.description ?? ''}`);
-  if (hit) out.push({ evidence: `${t.name}: ${showHidden(excerpt(t.description ?? '', Math.max(0, hit.index - t.name.length - 1)))}`, detail: poisonDetail(hit) });
+  if (hit) out.push({ evidence: `${t.name}: ${showHidden(excerpt(t.description ?? '', Math.max(0, hit.index - t.name.length - 1)))}`, detail: poisonDetail(hit), severity: hit.severity });
   for (const p of t.params ?? []) {
     for (const text of paramFields(p)) {
       const ph = poisonHit(text);
       if (!ph) continue;
-      out.push({ param: p.name, evidence: `${t.name}.${p.name}: ${showHidden(excerpt(text, ph.index))}`, detail: `${poisonDetail(ph)} This text is in the tool's parameter definition, which the model reads like the description.` });
+      out.push({ param: p.name, severity: ph.severity, evidence: `${t.name}.${p.name}: ${showHidden(excerpt(text, ph.index))}`, detail: `${poisonDetail(ph)} This text is in the tool's parameter definition, which the model reads like the description.` });
       break;
     }
   }
   return out;
+}
+
+/** Why part of one tool's definition could not be read in full (text over the limit, parameters left out), if so. */
+export function toolNotInspected(t: { name: string; description?: string; params?: ToolParam[] }): string | undefined {
+  if ((t.description ?? '').length + t.name.length > MAX_SCAN_TEXT) return `The description of "${t.name}" is longer than the ${MAX_SCAN_TEXT / 1024} KB that is read.`;
+  for (const p of t.params ?? []) {
+    if (p.truncated) return `A parameter of "${t.name}" ${p.name.startsWith('(') ? 'has more parts than were read' : `("${redactText(p.name).slice(0, 40)}") is longer than the limit`}.`;
+    if (paramFields(p).some((x) => x.length > MAX_SCAN_TEXT)) return `Text in a parameter of "${t.name}" is longer than the ${MAX_SCAN_TEXT / 1024} KB that is read.`;
+  }
+  return undefined;
 }
 
 /** A short piece of `text` around `index`, so evidence shows the suspicious part and not just the start. */

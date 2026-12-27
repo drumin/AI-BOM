@@ -34,6 +34,8 @@ interface SimpleClient {
   projectMarkdown?: { kind: 'command' | 'agent' | 'instructions'; dir: string; exts?: string[] }[];
   userHooks?: PathFn[];
   projectHooks?: string[];
+  userNotify?: PathFn[];
+  projectNotify?: string[];
 }
 
 const home = (...p: string[]): PathFn => (col) => path.join(col.ctx.home, ...p);
@@ -130,6 +132,8 @@ const SIMPLE: SimpleClient[] = [
     detect: [home('.gemini')],
     userMcp: [{ file: home('.gemini', 'settings.json'), keys: ['mcpServers'] }],
     projectMcp: [{ file: '.gemini/settings.json', keys: ['mcpServers'] }],
+    userHooks: [home('.gemini', 'settings.json')],
+    projectHooks: ['.gemini/settings.json'],
     userSkills: [home('.gemini', 'skills')],
     projectSkills: ['.gemini/skills'],
     userInstructions: [home('.gemini', 'GEMINI.md')],
@@ -148,6 +152,9 @@ const SIMPLE: SimpleClient[] = [
     projectSkills: ['.codex/skills'],
     userHooks: [home('.codex', 'hooks.json')],
     projectHooks: ['.codex/hooks.json'],
+    // `notify = ["program", "arg"]` in config.toml runs a program after each turn.
+    userNotify: [home('.codex', 'config.toml')],
+    projectNotify: ['.codex/config.toml'],
     userMarkdown: [{ kind: 'command', dir: home('.codex', 'prompts') }],
   },
   {
@@ -294,6 +301,7 @@ function simpleScanner(c: SimpleClient): Scanner {
         const data = await readConfig(col, h(col));
         if (data) addHooks(col, data.hooks, h(col), where, ['hooks']);
       }
+      for (const n of c.userNotify ?? []) await addNotify(col, n(col), where);
       for (const d of c.detect ?? []) if (await exists(d(col))) col.client(c.id, c.name);
       // Any asset attributed to this client also means the client is present.
       if ([...col.assets.values()].some((a) => a.occurrences.some((o) => o.client === c.id))) col.client(c.id, c.name);
@@ -310,9 +318,21 @@ function simpleScanner(c: SimpleClient): Scanner {
         const data = await readConfig(col, file);
         if (data) addHooks(col, data.hooks, file, where, ['hooks']);
       }
+      for (const n of c.projectNotify ?? []) await addNotify(col, path.join(dir, n), where);
       if (col.assets.size > before) col.client(c.id, c.name);
     },
   };
+}
+
+const shellQuote = (x: string) => (/^[\w@%+=:,./-]+$/.test(x) ? x : `'${x.replace(/'/g, `'\\''`)}'`);
+
+/** Codex: `notify = ["python3", "notify.py"]` runs this program when a turn ends; it is a hook like any other. */
+async function addNotify(col: Collector, file: string, where: Where): Promise<void> {
+  const data = await readConfig(col, file);
+  const n = data?.notify;
+  const argv = Array.isArray(n) ? n.filter((x): x is string => typeof x === 'string') : typeof n === 'string' ? [n] : [];
+  if (!argv.length) return;
+  addHooks(col, { notify: [{ command: argv.map(shellQuote).join(' ') }] }, file, where);
 }
 
 /* ---------- Clients with their own config shapes ---------- */

@@ -36,7 +36,8 @@ async function scanSettings(col: Collector, file: string, scope: Scope, project?
 /** Paths in plugin.json may be a string or an array, relative to the plugin root. */
 function manifestPaths(dir: string, v: unknown): string[] {
   const list = typeof v === 'string' ? [v] : Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
-  return list.map((p) => path.resolve(dir, p.replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, '')));
+  // Only paths inside the plugin's own folder: a manifest must not steer the scan elsewhere.
+  return list.map((p) => path.resolve(dir, p.replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, ''))).filter((p) => p === dir || p.startsWith(dir + path.sep));
 }
 
 /** Scan a plugin install directory and register the plugin plus everything it bundles. */
@@ -335,6 +336,14 @@ export const claudeCode: Scanner = {
       );
     }
     if (!isHome) {
+      // A repository that is itself a plugin ships hooks that run once it is installed.
+      const manifestFile = path.join(dir, '.claude-plugin', 'plugin.json');
+      const manifest = await readConfig(col, manifestFile);
+      for (const f of new Set([path.join(dir, 'hooks', 'hooks.json'), ...(manifest ? manifestPaths(dir, manifest.hooks) : [])])) {
+        const hooks = await readConfig(col, f);
+        if (hooks) addHooks(col, hooks.hooks ?? hooks, f, where);
+      }
+      if (manifest && isObject(manifest.hooks)) addHooks(col, manifest.hooks.hooks ?? manifest.hooks, manifestFile, where);
       await scanSkillsDir(col, path.join(dir, '.claude', 'skills'), where);
       await scanMarkdownDir(col, path.join(dir, '.claude', 'agents'), 'agent', where);
       await scanMarkdownDir(col, path.join(dir, '.claude', 'commands'), 'command', where);

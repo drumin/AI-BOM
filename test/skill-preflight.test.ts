@@ -102,6 +102,8 @@ describe('checking a skill before installing it', () => {
     symlinkSync(outside, path.join(dir, 'link'));
     const r = await run(dir);
     expect(r.inventory.assets.some((a) => a.name === 'elsewhere')).toBe(false);
+    // What a link points to was not checked, so the folder is not "safe".
+    expect(r.verdict).not.toBe('safe');
     await r.cleanup();
   });
 

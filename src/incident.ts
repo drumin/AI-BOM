@@ -4,6 +4,7 @@ import { applyChanges, type Op, type Snapshot } from './fix/index.js';
 import { getAt, hasAt, readJsonDoc } from './fix/jsonedit.js';
 import { activityMarkdown, readActivity } from './activity.js';
 import { dataDir, writeAtomic } from './util/store.js';
+import { realPathOf } from './util/paths.js';
 
 /**
  * "I think something went wrong." One step that:
@@ -72,7 +73,7 @@ export async function planIncident(inv: Inventory, home: string, keep: string[] 
         if (o.enabled !== false) plan.manual.push(o.via ? `${a.name}: comes with a plugin/extension (${o.source}); disable that plugin in its app.` : `${a.name}: remove it from ${o.source} by hand.`);
         continue;
       }
-      const file = expand(home, o.source);
+      const file = expand(home, realPathOf(a.id, o.source));
       let data: unknown;
       try {
         data = await doc(file);

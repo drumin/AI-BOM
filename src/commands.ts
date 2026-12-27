@@ -4,7 +4,7 @@ import readline from 'node:readline/promises';
 import { promises as fs } from 'node:fs';
 import type { Asset, FixKind, Inventory, Severity } from './types.js';
 import { scan, type ScanOptions } from './scan.js';
-import { applyFix, FIX_LABEL, forgetSnapshot, listSnapshots, planFix, publicPlan, undoFix, type FixContext } from './fix/index.js';
+import { applyFix, FIX_LABEL, forgetSnapshot, listSnapshots, planFix, publicPlan, publicSnapshot, undoFix, type FixContext } from './fix/index.js';
 import { defaultSecretStore } from './fix/keychain.js';
 import { clearTriage, defaultTriageFile, loadTriage, setTriage } from './triage.js';
 import { preflight, hookMessage, verdictOf } from './preflight.js';
@@ -108,7 +108,10 @@ export async function undoCommand(args: string[], v: { force?: boolean; forget?:
 export async function snapshotsCommand() {
   const list = await listSnapshots();
   if (!list.length) return console.log('No changes made by ai-bom yet.');
-  for (const s of list) console.log(`${s.id}  ${s.status === 'undone' ? dim('undone ') : green('applied')}  ${s.title}  ${dim(s.files.map((f) => f.replace(os.homedir(), '~')).join(', '))}`);
+  for (const snap of list) {
+    const s = publicSnapshot(snap);
+    console.log(`${s.id}  ${s.status === 'undone' ? dim('undone ') : green('applied')}  ${s.title}  ${dim(s.files.map((f) => f.replace(os.homedir(), '~')).join(', '))}`);
+  }
 }
 
 export async function triageCommand(args: string[], opts: ScanOptions, v: { reason?: string }) {

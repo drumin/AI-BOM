@@ -2,13 +2,14 @@ import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import type { Collector } from '../collector.js';
 import type { Asset, Capability, DeclaredTool, ToolBehavior, ToolParam } from '../types.js';
-import type { Findings } from '../checks/index.js';
+import { toolPoisoning, type Findings } from '../checks/index.js';
 import { CREDENTIAL_PATHS, SUSPICIOUS_HOSTS } from '../checks/capabilities.js';
 import { normalizePypi } from '../vulns/installed.js';
 import { compareVersions } from '../vulns/semver.js';
 import { isDir, listDir } from '../util/fs.js';
 import { jsParams, pyParams, type ParamContext } from './schema.js';
-import { calledNames, firstString, functionBodies, identifiers, langOf, matchBracket, pyBlock, stringConstants, stringExpr, type Lang, type WorkMeter } from './code.js';
+import { MAX_SCAN_TEXT } from './sensitive.js';
+import { BIG_REGION, MAX_REGION, calledNames, firstString, functionBodies, identifiers, langOf, matchBracket, pyBlock, stringConstants, stringExpr, type Lang, type WorkMeter } from './code.js';
 
 /**
  * "Does the tool do what it says?"
@@ -267,6 +268,30 @@ interface FoundTool {
 /** Where reading one file had to stop short (a limit was reached), in plain words. */
 interface ReadNotes {
   skipped: string[];
+  /** Raw text of registrations that could not be read as code, still checked for hidden instructions. */
+  raw: { name: string; texts: string[] }[];
+}
+
+/** Bracket matching with a second, much larger try when the usual limit ran out: a tool registered with a very long description must still be read. */
+function matchRegistration(text: string, open: number, meter: WorkMeter): number {
+  const before = meter.left;
+  const close = matchBracket(text, open, meter);
+  if (close >= 0 || meter.exhausted || before - meter.left < Math.min(text.length - open, MAX_REGION)) return close;
+  return matchBracket(text, open, meter, BIG_REGION);
+}
+
+/**
+ * A registration whose brackets could not be matched is never dropped quietly: it is reported as not read in full,
+ * and its raw text (the start up to the per-field limit, and the end) is still checked for hidden instructions.
+ */
+function unreadRegistration(text: string, open: number, rel: string, notes: ReadNotes, next = /\.(?:tool|registerTool|addTool)\s*\(|\bTool\s*\(/): void {
+  // Up to the next registration (or the end of the file): that is as far as this one can reach.
+  const rest = text.slice(open + 1);
+  const stop = rest.search(next);
+  const raw = stop < 0 ? rest : rest.slice(0, stop);
+  const name = raw.match(/^\s*(["'`])([\w.:-]{1,80})\1/)?.[2] ?? raw.slice(0, 600).match(/\bname\s*[:=]\s*(["'`])([\w.:-]{1,80})\1/)?.[2];
+  notes.skipped.push(`${rel}: the registration of ${name ? `"${name}"` : 'a tool'} is too long or too tangled to read in full; only its start and end were checked`);
+  notes.raw.push({ name: name ?? '(unnamed tool)', texts: [raw.slice(0, MAX_SCAN_TEXT), ...(raw.length > MAX_SCAN_TEXT ? [raw.slice(-MAX_SCAN_TEXT)] : [])] });
 }
 
 /** Most tools registered in one file that are read, and characters of bracket matching allowed per file. */
@@ -306,8 +331,11 @@ function jsTools(src: SourceFile, consts: Map<string, string>, notes: ReadNotes)
       break;
     }
     const open = m.index! + m[0].length - 1;
-    const close = matchBracket(text, open, meter);
-    if (close < 0) continue;
+    const close = matchRegistration(text, open, meter);
+    if (close < 0) {
+      if (!meter.exhausted) unreadRegistration(text, open, rel, notes);
+      continue;
+    }
     const region = text.slice(open + 1, close - 1);
     let name = firstString(region);
     let description: string | undefined;
@@ -319,7 +347,11 @@ function jsTools(src: SourceFile, consts: Map<string, string>, notes: ReadNotes)
       name = region.match(/\bname\s*:\s*(["'`])([\w.:-]+)\1/)?.[2];
       description = stringExpr(region.match(/\bdescription\s*:\s*([\s\S]{0,2000})/)?.[1] ?? '', resolve);
     }
-    if (!name || !/^[\w.:-]{1,80}$/.test(name)) continue;
+    if (!name || !/^[\w.:-]{1,80}$/.test(name)) {
+      // No readable name (built at run time): the text is still read by the model, so check what is there.
+      notes.raw.push({ name: '(tool registered under a computed name)', texts: [region.slice(0, MAX_SCAN_TEXT), ...(region.length > MAX_SCAN_TEXT ? [region.slice(-MAX_SCAN_TEXT)] : [])] });
+      continue;
+    }
     names.add(name);
     const unresolved: string[] = [];
     out.push({ name, description, params: jsParams(region, paramContext(src, consts, meter, unresolved, description)), unresolved, body: region, file: src.file, line: lineAt(m.index!), lang: 'js' });
@@ -353,7 +385,8 @@ function jsTools(src: SourceFile, consts: Map<string, string>, notes: ReadNotes)
           if (close > 0) body = text.slice(open, close);
         }
       }
-      const close = matchBracket(text, m.index!, meter);
+      const close = matchRegistration(text, m.index!, meter);
+      if (close < 0 && !meter.exhausted) unreadRegistration(text, m.index!, rel, notes);
       const unresolved: string[] = [];
       const params = close > 0 ? jsParams(text.slice(m.index!, close), paramContext(src, consts, meter, unresolved, description)) : [];
       out.push({ name, description, params, unresolved, body, file: src.file, line: lineAt(m.index!), lang: 'js' });
@@ -390,8 +423,11 @@ function pyTools(src: SourceFile, consts: Map<string, string>, notes: ReadNotes)
   let low = 0;
   for (const m of text.matchAll(/\bTool\s*\(\s*(?=[\s\S]{0,400}\bname\s*=)/g)) {
     const open = m.index! + m[0].indexOf('(');
-    const close = matchBracket(text, open, meter);
-    if (close < 0) continue;
+    const close = matchRegistration(text, open, meter);
+    if (close < 0) {
+      if (!meter.exhausted) unreadRegistration(text, open, rel, notes);
+      continue;
+    }
     const call = text.slice(open, close);
     const name = call.match(/\bname\s*=\s*["']([\w.:-]+)["']/)?.[1];
     if (!name || names.has(name)) continue;
@@ -537,7 +573,7 @@ function compare(tool: FoundTool, b: Behavior, serverVocab: Set<string>, configu
 const projectOrigin = (a: Asset): boolean => a.occurrences.some((o) => (o.scope === 'project' || o.scope === 'local') && !!o.project);
 
 export async function analyzeTools(col: Collector, f: Findings, tilde: (p: string) => string): Promise<void> {
-  const cache = new Map<string, { tools: FoundTool[]; fns: Map<string, string>; consts: Map<string, string>; langs: Map<string, Lang>; skipped: string[] }>();
+  const cache = new Map<string, { tools: FoundTool[]; fns: Map<string, string>; consts: Map<string, string>; langs: Map<string, Lang>; skipped: string[]; raw: ReadNotes['raw'] }>();
   for (const a of col.assets.values()) {
     if (a.kind !== 'mcp-server' || !a.mcp || a.mcp.url) continue;
     // Code a repository supplies is read as strictly as possible, and anything left out is reported.
@@ -553,13 +589,14 @@ export async function analyzeTools(col: Collector, f: Findings, tilde: (p: strin
     if (!parsed) {
       const read = await readSourcesDetailed(dir, { strict: fromRepo });
       const skipped = [...read.skipped];
+      const raw: ReadNotes['raw'] = [];
       const srcs = read.files;
       const tools: FoundTool[] = [];
       const fns = new Map<string, string>();
       const consts = new Map<string, string>();
       for (const s of srcs) for (const [k, v] of stringConstants(s.text)) if (!consts.has(k)) consts.set(k, v);
       for (const s of srcs) {
-        const notes: ReadNotes = { skipped };
+        const notes: ReadNotes = { skipped, raw };
         tools.push(...(s.lang === 'js' ? jsTools(s, consts, notes) : pyTools(s, consts, notes)));
         const meter: WorkMeter = { left: WORK_PER_FILE };
         for (const [k, v] of functionBodies(s.text, s.lang, meter)) if (!fns.has(k)) fns.set(k, v);
@@ -568,7 +605,7 @@ export async function analyzeTools(col: Collector, f: Findings, tilde: (p: strin
       // Compiled output often duplicates the source (src/ + dist/); keep the first of each name.
       const unique = [...new Map(tools.map((t) => [t.name, t])).values()];
       if (unique.length > 200) skipped.push(`${unique.length} tools are registered; the first 200 were read`);
-      parsed = { tools: unique.slice(0, 200), fns, consts, langs: new Map(), skipped: [...new Set(skipped)] };
+      parsed = { tools: unique.slice(0, 200), fns, consts, langs: new Map(), skipped: [...new Set(skipped)], raw };
       cache.set(dir, parsed);
     }
     if (fromRepo) {
@@ -576,6 +613,14 @@ export async function analyzeTools(col: Collector, f: Findings, tilde: (p: strin
       if (why.length) f.add('CONTENT-NOT-INSPECTED', 'low', { asset: a, location: where, title: `${a.name}: part of the code this server runs was not inspected`, evidence: why.slice(0, 3).join('; '), detail: why.length > 3 ? `${why.length} things in all were left out.` : undefined });
     }
     a.mcp.sourceDir = dir;
+    // Registrations that could not be read as code: their raw text is still checked for hidden instructions.
+    for (const r of parsed.raw) {
+      for (const text of r.texts) {
+        for (const p of toolPoisoning({ name: r.name, description: text })) {
+          f.add('MCP-TOOL-POISONING', p.severity, { asset: a, location: where, evidence: p.evidence, detail: `${p.detail ? `${p.detail} ` : ''}Found in the raw text of a tool registration that could not be read in full.` });
+        }
+      }
+    }
     if (!parsed.tools.length) continue;
 
     const vocab = new Set([...words(a.name), ...words(a.mcp.package?.name ?? '')].filter((w) => !STOP.has(w)));

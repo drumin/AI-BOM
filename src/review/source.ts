@@ -2,9 +2,10 @@ import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { parse, type ParseError } from 'jsonc-parser';
 import type { Asset } from '../types.js';
-import { redactLine } from '../fix/jsonedit.js';
-import { classifySecret, maskValue, redactArgs } from '../util/secrets.js';
+import { redactDocument } from '../fix/jsonedit.js';
+import { classifySecret, maskValue, redactArgs, redactTokens } from '../util/secrets.js';
 import { walkFiles } from '../util/fs.js';
+import { realPathOf } from '../util/paths.js';
 
 export interface SourceFile {
   name: string;
@@ -21,7 +22,7 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const formatOf = (name: string): SourceFile['format'] => (/\.(md|mdc|markdown)$/i.test(name) ? 'markdown' : /\.jsonc?$/i.test(name) ? 'json' : 'text');
 
 function clean(text: string): { text: string; truncated: boolean } {
-  const redacted = text.split('\n').map(redactLine).join('\n');
+  const redacted = redactDocument(text);
   return redacted.length > MAX_FILE_CHARS ? { text: redacted.slice(0, MAX_FILE_CHARS), truncated: true } : { text: redacted, truncated: false };
 }
 
@@ -76,14 +77,14 @@ export async function assetSource(a: Asset, home: string): Promise<SourceFile[]>
       const picked = pick?.(raw);
       const json = picked === undefined && formatOf(file) === 'json' ? safeJson(raw) : undefined;
       const shown = clean(picked ?? json ?? raw);
-      out.push({ name, format: picked !== undefined ? 'json' : formatOf(file), ...shown });
+      out.push({ name: redactTokens(name), format: picked !== undefined ? 'json' : formatOf(file), ...shown });
     } catch {
       /* unreadable */
     }
   };
 
   if (a.path) {
-    const root = expand(a.path);
+    const root = expand(realPathOf(a.id, a.path));
     const st = await fs.stat(root).catch(() => undefined);
     if (st?.isDirectory()) {
       const files = (await walkFiles(root, 4, 200)).filter((f) => TEXT.test(f)).sort((x, y) => Number(/skill\.md$|readme/i.test(path.basename(y))) - Number(/skill\.md$|readme/i.test(path.basename(x))) || x.localeCompare(y));
@@ -92,7 +93,7 @@ export async function assetSource(a: Asset, home: string): Promise<SourceFile[]>
   }
   if (!out.length) {
     for (const src of [...new Set(a.occurrences.map((o) => o.source))]) {
-      const file = expand(src);
+      const file = expand(realPathOf(a.id, src));
       const st = await fs.stat(file).catch(() => undefined);
       if (st?.isDirectory()) continue;
       await add(file, path.basename(file), a.kind === 'mcp-server' && /\.jsonc?$/i.test(file) ? (raw) => serverEntry(raw, a.occurrences.find((o) => o.source === src)?.name ?? a.name) : undefined);

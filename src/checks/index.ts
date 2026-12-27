@@ -877,6 +877,12 @@ export function toolPoisoning(t: { name: string; description?: string; params?: 
   const out: ToolPoison[] = [];
   const hit = poisonHit(`${t.name} ${t.description ?? ''}`);
   if (hit) out.push({ evidence: `${t.name}: ${showHidden(excerpt(t.description ?? '', Math.max(0, hit.index - t.name.length - 1)))}`, detail: poisonDetail(hit), severity: hit.severity });
+  else if ((t.description?.length ?? 0) > MAX_SCAN_TEXT) {
+    // Padding in front of an instruction must not hide it: the end of an over-long description is read too.
+    const tail = t.description!.slice(-MAX_SCAN_TEXT);
+    const th = poisonHit(tail);
+    if (th) out.push({ evidence: `${t.name}: …${showHidden(excerpt(tail, th.index))}`, detail: `${poisonDetail(th)} It is at the end of a description that is longer than the ${MAX_SCAN_TEXT / 1024} KB that is read in full.`, severity: th.severity });
+  }
   for (const p of t.params ?? []) {
     for (const text of paramFields(p)) {
       const ph = poisonHit(text);

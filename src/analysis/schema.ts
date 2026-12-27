@@ -329,7 +329,8 @@ function looseStrings(region: string, covered: Set<string>, lang: 'js' | 'py'): 
   const out: ToolParam[] = [];
   const text = region.length > 200_000 ? region.slice(0, 200_000) : region;
   let seen = 0;
-  for (let i = 0; i < text.length && seen < 3000; i++) {
+  let i = 0;
+  for (; i < text.length && seen < 3000; i++) {
     const c = text[i];
     if (lang === 'js' && c === '/' && text[i + 1] === '/') i = text.indexOf('\n', i) < 0 ? text.length : text.indexOf('\n', i);
     else if (lang === 'js' && c === '/' && text[i + 1] === '*') i = text.indexOf('*/', i + 2) < 0 ? text.length : text.indexOf('*/', i + 2) + 1;
@@ -346,6 +347,8 @@ function looseStrings(region: string, covered: Set<string>, lang: 'js' | 'py'): 
       else if (poisonHit(lit)) out.push({ name: OTHER_TEXT, description: lit });
     }
   }
+  // Text past the limits was not read: say so, so the tool is not called clean.
+  if (region.length > text.length || i < text.length) out.push({ name: MORE, truncated: true });
   return out;
 }
 

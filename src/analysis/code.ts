@@ -10,7 +10,9 @@ export type Lang = 'js' | 'py';
 export const langOf = (file: string): Lang | undefined =>
   /\.(m|c)?[jt]sx?$/i.test(file) && !/\.d\.ts$/i.test(file) ? 'js' : /\.py$/i.test(file) ? 'py' : undefined;
 
-const MAX_REGION = 40_000;
+export const MAX_REGION = 40_000;
+/** What a tool registration may span before it is read only at its start and end (see `matchBracket`'s `limit`). */
+export const BIG_REGION = 1_000_000;
 
 /** A shared allowance of characters that bracket matching may read, so one huge file cannot make a scan crawl. */
 export interface WorkMeter {
@@ -19,15 +21,19 @@ export interface WorkMeter {
   exhausted?: boolean;
 }
 
-/** Index just past the bracket matching the one at `open` (JS-ish syntax), or -1. Stops at once when `meter` is used up. */
-export function matchBracket(text: string, open: number, meter?: WorkMeter): number {
+/**
+ * Index just past the bracket matching the one at `open` (JS-ish syntax), or -1. Stops at once when `meter` is used up.
+ * Reads at most `limit` characters; a caller that must not lose a region retries with a larger one when the first
+ * attempt used up its whole allowance.
+ */
+export function matchBracket(text: string, open: number, meter?: WorkMeter, limit = MAX_REGION): number {
   if (meter && meter.left <= 0) {
     meter.exhausted = true;
     return -1;
   }
   const pairs: Record<string, string> = { '(': ')', '{': '}', '[': ']' };
   const stack: string[] = [];
-  const end = Math.min(text.length, open + MAX_REGION);
+  const end = Math.min(text.length, open + limit);
   for (let i = open; i < end; i++) {
     const c = text[i];
     const n = text[i + 1];

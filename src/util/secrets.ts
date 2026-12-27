@@ -26,10 +26,12 @@ const TOKEN_PATTERNS: { name: string; re: RegExp }[] = [
   { name: 'Notion token', re: /\b(?:secret_|ntn_)[A-Za-z0-9]{40,1024}/ },
   { name: 'Linear API key', re: /lin_api_[A-Za-z0-9]{30,1024}/ },
   // A header on its own (a documentation example, a grep pattern) is not a key: it needs the start of a base64 body
-  // (or the legacy "Proc-Type" header) right after it. The match takes the whole body so a mask hides all of it.
+  // (or the legacy "Proc-Type" header) right after it. The body may be wrapped at any width (64 columns is usual,
+  // 60 and 76 are common, some tools write one long line); the last line is short and has to be taken too, or a few
+  // characters of the key would be left behind. The match takes the whole body so a mask hides all of it.
   {
     name: 'Private key',
-    re: new RegExp(`-----BEGIN ${PEM_NAME}-----(?=(?:\\s|\\\\[nr]){0,8}(?:[A-Za-z0-9+/]{64}|Proc-Type:))(?:(?:\\s|\\\\[nr]){0,8}[A-Za-z0-9+/=]{16,200}){0,400}(?:(?:\\s|\\\\[nr]){0,8}-----END ${PEM_NAME}-----)?`),
+    re: new RegExp(`-----BEGIN ${PEM_NAME}-----(?=(?:\\s|\\\\[nr]){0,8}(?:[A-Za-z0-9+/]{40}|Proc-Type:))(?:(?:\\s|\\\\[nr]){0,8}(?:[A-Za-z0-9+/=]{16,200}|(?:Proc-Type|DEK-Info):[^\\n\\r\\\\]{1,200})){0,400}(?:(?:\\s|\\\\[nr]){0,8}[A-Za-z0-9+/=]{1,200}(?=(?:\\s|\\\\[nr]){0,8}-----END))?(?:(?:\\s|\\\\[nr]){0,8}-----END ${PEM_NAME}-----)?`),
   },
   { name: 'JWT', re: /\beyJ[A-Za-z0-9_-]{10,512}\.eyJ[A-Za-z0-9_-]{10,4096}\.[A-Za-z0-9_-]{10,1024}/ },
 ];
@@ -202,6 +204,18 @@ function maskSpans(text: string, spans: TokenMatch[]): string {
   return out + text.slice(at);
 }
 
+/**
+ * Mask only the well-known credential formats (`ghp_…`, `AKIA…`, `sk-…`), nothing else. For text that is not a
+ * command or a config value but a name or a path, where a secret-shaped file or folder name must not be shown.
+ */
+export function redactTokens(text: string): string {
+  // Every format is at least 20 characters long.
+  if (text.length < 20) return text;
+  let out = text;
+  for (const p of TOKEN_GLOBAL) out = out.replace(p.re, '<redacted>');
+  return out;
+}
+
 /** Mask every credential typed on a command line (see `commandMatches`) and every known token format. */
 export function redactCommands(text: string): string {
   return maskSpans(text, [...tokenMatches(text), ...commandMatches(text)]);
@@ -274,21 +288,50 @@ export function redactUrl(url: string): string {
   }
 }
 
-/** Redact CLI args: the value after a secret-looking flag, and any token. */
-export function redactArgs(args: string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
+/** The value after a secret-looking flag (`--password`, `--api-key`, `-u user:pw`) is its own word in an argument list. */
+const isSecretFlag = (a: string | undefined): boolean => !!a && /^--?[\w-]*(key|token|secret|password|passwd|pwd)[\w-]*$/i.test(a);
+const isUserFlag = (a: string | undefined): boolean => !!a && /^(?:-u|-U|--user|--proxy-user)$/.test(a);
+const isUserPassword = (a: string): boolean => /^[^:\s]{1,64}:(?!\d+$)\S{4,}$/.test(a) && !isReference(a.split(':')[1] ?? '');
+
+/**
+ * Mask the words of an argument list that are secret values because of the word before them, or because the
+ * command line they form holds a credential (`curl -u user:pw`, `sshpass -p x`, `Authorization:`, `Bearer`, `x` as
+ * three words). Everything else is returned as it was, so a caller can use it where the text must stay as written
+ * (a diff of a config file).
+ */
+export function maskArgWords(args: string[]): string[] {
+  const out = args.map((a, i) => {
     const prev = args[i - 1];
-    if (prev && /^--?[\w-]*(key|token|secret|password|passwd|pwd)[\w-]*$/i.test(prev) && !isReference(a)) {
-      out.push(maskValue(a));
-    } else if (prev && /^(?:-u|-U|--user|--proxy-user)$/.test(prev) && /^[^:\s]{1,64}:(?!\d+$)\S{4,}$/.test(a) && !isReference(a.split(':')[1] ?? '')) {
-      out.push(maskValue(a));
-    } else if (/^https?:\/\//.test(a)) {
-      out.push(redactUrl(a));
-    } else {
-      out.push(redactText(a));
+    if (!a || isReference(a)) return a;
+    if (isSecretFlag(prev)) return maskValue(a);
+    if (isUserFlag(prev) && isUserPassword(a)) return maskValue(a);
+    return a;
+  });
+  // The words read as one command line: a credential that spans words is masked word by word, flags and names kept.
+  const starts: number[] = [];
+  let at = 0;
+  for (const a of out) {
+    starts.push(at);
+    at += a.length + 1;
+  }
+  const line = out.join(' ');
+  for (const m of [...tokenMatches(line), ...commandMatches(line)]) {
+    const hit = out.map((_, i) => i).filter((i) => out[i] && m.index < starts[i] + out[i].length && starts[i] < m.index + m.length);
+    const maskable = (i: number) => !/^--?[A-Za-z]/.test(out[i]) && out[i] !== maskValue();
+    for (const i of hit) {
+      // A credential across several words masks each of them; inside one word, only a word that is wholly the value (and that a text pass would leave alone).
+      const whole = m.index <= starts[i] && m.index + m.length >= starts[i] + out[i].length && redactText(out[i]) === out[i];
+      if (maskable(i) && (hit.length > 1 || whole)) out[i] = maskValue(out[i]);
     }
   }
   return out;
+}
+
+/** Redact CLI args: the value after a secret-looking flag, and any token. */
+export function redactArgs(args: string[]): string[] {
+  const masked = maskArgWords(args);
+  return masked.map((a, i) => {
+    if (a !== args[i]) return a;
+    return /^https?:\/\//.test(a) ? redactUrl(a) : redactText(a);
+  });
 }

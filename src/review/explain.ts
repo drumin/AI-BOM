@@ -4,8 +4,9 @@ import Anthropic from '@anthropic-ai/sdk';
 import { betaZodOutputFormat } from '@anthropic-ai/sdk/helpers/beta/zod';
 import * as z from 'zod/v4';
 import type { Asset } from '../types.js';
-import { redactText } from '../util/secrets.js';
-import { redactLine, sha256 } from '../fix/jsonedit.js';
+import { redactText, redactTokens } from '../util/secrets.js';
+import { realPathOf } from '../util/paths.js';
+import { redactDocument, sha256 } from '../fix/jsonedit.js';
 import { dataDir, readJsonFile, writeJsonFile } from '../util/store.js';
 import { walkFiles } from '../util/fs.js';
 import { readSources } from '../analysis/tools.js';
@@ -59,11 +60,11 @@ export async function reviewInput(a: Asset, home: string): Promise<ReviewInput> 
       truncated = true;
       return;
     }
-    const clean = text.split('\n').map(redactLine).join('\n');
+    const clean = redactDocument(text);
     const room = MAX_CHARS - chars;
     if (clean.length > room) truncated = true;
     const part = clean.slice(0, room);
-    files.push({ name, text: part });
+    files.push({ name: redactTokens(name), text: part });
     chars += part.length;
   };
   const readFile = async (p: string, name: string) => {
@@ -85,7 +86,7 @@ export async function reviewInput(a: Asset, home: string): Promise<ReviewInput> 
     add('hook.txt', `Event: ${a.hook.event}${a.hook.matcher ? ` (matcher ${a.hook.matcher})` : ''}\nCommand: ${redactText(a.hook.command)}`);
     for (const s of a.hook.explanation?.scripts ?? []) await readFile(expand(s), path.basename(s));
   } else if (a.path) {
-    const root = expand(a.path);
+    const root = expand(realPathOf(a.id, a.path));
     const st = await fs.stat(root).catch(() => undefined);
     if (st?.isDirectory()) for (const rel of (await walkFiles(root, 4, 200)).filter((f) => TEXT.test(f)).slice(0, 40)) await readFile(path.join(root, rel), rel);
     else await readFile(root, path.basename(root));

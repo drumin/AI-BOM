@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { applyEdits, createScanner, modify, parse, SyntaxKind, type ParseError, type FormattingOptions } from 'jsonc-parser';
-import { classifySecret, maskValue, redactCommands, redactText } from '../util/secrets.js';
+import { applyEdits, createScanner, modify, parse, parseTree, SyntaxKind, type Node, type ParseError, type FormattingOptions } from 'jsonc-parser';
+import { classifySecret, maskArgWords, maskValue, redactCommands, redactText } from '../util/secrets.js';
 
 export type JsonPath = (string | number)[];
 
@@ -90,10 +90,54 @@ function sortKeys(v: unknown): unknown {
   return v;
 }
 
+/**
+ * Mask the strings of every array in a JSON(C) document as the words of one command line. In a pretty-printed
+ * file `"--password",` and its value are on different lines, so nothing that looks at one line can tell the value
+ * is a secret. Only string tokens are replaced (in place), so line numbers and layout stay as they were.
+ */
+export function redactStructured(text: string): string {
+  let root: Node | undefined;
+  try {
+    root = parseTree(text, [], { allowTrailingComma: true });
+  } catch {
+    return text;
+  }
+  if (!root) return text;
+  const edits: { offset: number; length: number; value: string }[] = [];
+  const visit = (n: Node, depth: number) => {
+    if (depth > 64) return;
+    if (n.type === 'array' && n.children?.some((c) => c.type === 'string')) {
+      const words = n.children.map((c) => (c.type === 'string' ? (c.value as string) : ''));
+      const masked = maskArgWords(words);
+      n.children.forEach((c, i) => {
+        if (c.type === 'string' && masked[i] !== words[i]) edits.push({ offset: c.offset, length: c.length, value: JSON.stringify(masked[i]) });
+      });
+    }
+    for (const c of n.children ?? []) visit(c, depth + 1);
+  };
+  visit(root, 0);
+  let out = text;
+  for (const e of edits.sort((x, y) => y.offset - x.offset)) out = out.slice(0, e.offset) + e.value + out.slice(e.offset + e.length);
+  return out;
+}
+
+/** Does this value hold anything that would be masked when it is shown (a token, a password flag, a credential in a header)? */
+export function holdsMaskable(value: unknown): boolean {
+  const text = JSON.stringify(value, null, 2) ?? '';
+  return redactStructured(text).split('\n').map(redactLine).join('\n') !== text;
+}
+
 /** A compact line diff (changed region plus two lines of context), with secrets redacted. */
 export function lineDiff(before: string, after: string, context = 2): string {
   const a = before.split(/\r?\n/);
   const b = after.split(/\r?\n/);
+  // What is shown comes from the masked text (same lines, same layout); which lines changed is judged on the real text.
+  const shown = (text: string, lines: string[]): string[] => {
+    const masked = redactStructured(text).split(/\r?\n/);
+    return masked.length === lines.length ? masked : lines;
+  };
+  const sa = shown(before, a);
+  const sb = shown(after, b);
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
   let endA = a.length - 1;
@@ -105,10 +149,10 @@ export function lineDiff(before: string, after: string, context = 2): string {
   const out: string[] = [];
   const from = Math.max(0, start - context);
   out.push(`@@ line ${from + 1} @@`);
-  for (let i = from; i < start; i++) out.push(`  ${a[i]}`);
-  for (let i = start; i <= endA; i++) out.push(`- ${a[i]}`);
-  for (let i = start; i <= endB; i++) out.push(`+ ${b[i]}`);
-  for (let i = endA + 1; i <= Math.min(a.length - 1, endA + context); i++) out.push(`  ${a[i]}`);
+  for (let i = from; i < start; i++) out.push(`  ${sa[i]}`);
+  for (let i = start; i <= endA; i++) out.push(`- ${sa[i]}`);
+  for (let i = start; i <= endB; i++) out.push(`+ ${sb[i]}`);
+  for (let i = endA + 1; i <= Math.min(a.length - 1, endA + context); i++) out.push(`  ${sa[i]}`);
   const lines = out.map(redactLine);
   // ~/.claude.json can have enormous lines; keep the preview readable.
   return lines.map((l) => (l.length > 400 ? `${l.slice(0, 399)}…` : l)).slice(0, 120).join('\n');
@@ -145,6 +189,14 @@ export function redactLine(line: string): string {
   const strings = pairs.replace(/"((?:[^"\\]|\\.)*)"/g, (_m, raw: string) => `"${mask(raw)}"`);
   // Finally the line as plain text, for what is not inside a JSON string.
   return redactCommands(redactText(strings));
+}
+
+/**
+ * Redact a whole document: the whole text first (a private key spans many lines, and no single line holds a match),
+ * then line by line for the JSON-aware rules in `redactLine`.
+ */
+export function redactDocument(text: string): string {
+  return redactText(text).split('\n').map(redactLine).join('\n');
 }
 
 /**

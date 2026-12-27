@@ -31,7 +31,8 @@ import { indexInstalled, installedVersions } from './vulns/installed.js';
 import { dataDir } from './util/store.js';
 import { recordScan } from './state.js';
 import { computeScore } from './score.js';
-import { redactArgs, redactRecord, redactText, redactUrl } from './util/secrets.js';
+import { redactArgs, redactRecord, redactText, redactTokens, redactUrl } from './util/secrets.js';
+import { rememberRealPath } from './util/paths.js';
 import { shortHash, stableJson } from './util/hash.js';
 
 export const VERSION = '0.3.0';
@@ -358,8 +359,7 @@ export async function scan(opts: ScanOptions = {}): Promise<Inventory> {
 
   if (opts.historyFile) inventory = await applyHistory(inventory, opts.historyFile, !opts.historyReadOnly);
   if (opts.recordAs) await recordScan(inventory, opts.recordAs);
-  if (!opts.keepHomePaths) inventory = replaceHome(inventory, ctx.home);
-  return inventory;
+  return shownForm(inventory, ctx.home, !opts.keepHomePaths);
 }
 
 async function addCloudConnectors(col: Collector, file: string) {
@@ -471,16 +471,25 @@ async function applyHistory(inv: Inventory, file: string, save: boolean): Promis
   return inv;
 }
 
-function replaceHome<T>(value: T, home: string): T {
-  if (!home || home === '/') return value;
+/**
+ * What is shown: the home folder as `~`, and any well-known credential format in a name, path, error or note masked
+ * (a skill folder or file named after a token). The real paths of assets stay available to fixes (`realPathOf`).
+ */
+function shownForm(inv: Inventory, home: string, tildeHome: boolean): Inventory {
   const escaped = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(escaped + String.raw`(?=[\/\s"':]|$)`, 'g');
-  const sub = (s: string) => s.replace(re, '~');
+  const re = tildeHome && home && home !== '/' ? new RegExp(escaped + String.raw`(?=[\/\s"':]|$)`, 'g') : undefined;
+  const home_ = (s: string) => (re ? s.replace(re, '~') : s);
+  const sub = (s: string) => redactTokens(home_(s));
+  for (const a of inv.assets) {
+    for (const p of new Set([a.path, ...a.occurrences.map((o) => o.source)])) {
+      if (p && sub(p) !== home_(p)) rememberRealPath(a.id, sub(p), p);
+    }
+  }
   const walk = (v: unknown): unknown => {
     if (typeof v === 'string') return sub(v);
     if (Array.isArray(v)) return v.map(walk);
     if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [sub(k), walk(x)]));
     return v;
   };
-  return walk(value) as T;
+  return walk(inv) as Inventory;
 }

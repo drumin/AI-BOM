@@ -5,11 +5,12 @@ import type { Asset, Finding, FixKind, Inventory, Occurrence } from '../types.js
 import { normalizeMcpEntry } from '../mcp.js';
 import { pinnedArgs, upgradeTarget } from '../vulns/fix.js';
 import { compareVersions } from '../vulns/semver.js';
-import { classifySecret, redactText } from '../util/secrets.js';
+import { classifySecret, redactText, redactTokens } from '../util/secrets.js';
 import { atRestKind, holdsSecret } from '../analysis/atrest.js';
 import { approvalSettings } from '../scanners/approvals.js';
+import { realPathOf } from '../util/paths.js';
 import { dataDir, readJsonFile, writeAtomic, writeJsonFile } from '../util/store.js';
-import { deepEqual, editText, getAt, hasAt, lineDiff, makeSplice, readJsonDoc, restoreSplice, sha256, type JsonPath, type Splice } from './jsonedit.js';
+import { deepEqual, editText, getAt, hasAt, holdsMaskable, lineDiff, makeSplice, readJsonDoc, restoreSplice, sha256, type JsonPath, type Splice } from './jsonedit.js';
 import { ensureLauncher, LAUNCHER_NAME, launcherPath, serviceName, type SecretStore } from './keychain.js';
 
 /**
@@ -23,12 +24,22 @@ import { ensureLauncher, LAUNCHER_NAME, launcherPath, serviceName, type SecretSt
  *  - Every applied fix records its inverse in ~/.ai-bom/snapshots/<id>/, and
  *    `ai-bom undo <id>` reverts it, refusing if you edited the same spot since.
  *  - No full copies of config files are kept (they often hold secrets); the
- *    snapshot only has the entries that were changed.
+ *    snapshot only has the entries that were changed. Those entries are kept
+ *    as they were, so a removed entry that held a secret leaves that secret in
+ *    the snapshot (owner-only). Only a secret that a fix moves to the keychain
+ *    is swapped for a placeholder there. Plans say so (see SNAPSHOT_SECRET_WARNING),
+ *    and `undo --forget` deletes such a snapshot once the key is rotated.
+ *  - What a plan, a snapshot list or the audit log shows is masked: a file or
+ *    folder named after a token is not printed. The real paths stay in the ops.
  */
 
 /** Undo needs the removed rule back, so the snapshot keeps it. Said wherever a plan removes a rule that holds a secret. */
 const SNAPSHOT_SECRET_WARNING =
-  'Rotate the credential: it was readable in this file. The snapshot that Undo needs keeps the removed rule, secret included, in ~/.ai-bom/snapshots (owner-only). Once you have rotated the key, run "ai-bom undo --forget <snapshot>" to delete that snapshot (the change then can no longer be undone).';
+  'Rotate the credential: it was readable in this file. The snapshot that Undo needs keeps the removed text, secret included, in ~/.ai-bom/snapshots (owner-only). Once you have rotated the key, run "ai-bom undo --forget <snapshot>" to delete that snapshot (the change then can no longer be undone).';
+
+/** Quarantine moves, it does not erase: anything secret in the item is still on disk until the quarantine copy is deleted. */
+const QUARANTINE_KEEPS_FILES =
+  'The original is kept, secrets included, in ~/.ai-bom/quarantine (owner-only) until you delete it there. If it holds a credential, rotate it as well.';
 
 type Present = { present: true; value: unknown } | { present: false };
 
@@ -179,7 +190,7 @@ async function planPin(ctx: FixContext, d: Draft, a: Asset, f?: Finding) {
   d.title = `Pin ${a.mcp!.package!.name} to ${version}`;
   d.summary = `Every config that starts ${a.name} will run exactly ${a.mcp!.package!.name}@${version} instead of whatever version the runner picks.`;
   for (const o of editable(a)) {
-    const file = expand(ctx.home, o.source);
+    const file = expand(ctx.home, realPathOf(a.id, o.source));
     const doc = await readJsonDoc(file);
     const entry = getAt(doc.data, o.jsonPath!) as Record<string, unknown> | undefined;
     const norm = normalizeMcpEntry(entry);
@@ -206,7 +217,7 @@ async function planRemoveEntry(ctx: FixContext, d: Draft, a: Asset) {
   d.title = `Remove ${a.name} from your configs`;
   d.summary = `${a.name} is taken out of every JSON config that starts it. The entries are kept in the snapshot, so Undo puts them back exactly.`;
   for (const o of editable(a)) {
-    const file = expand(ctx.home, o.source);
+    const file = expand(ctx.home, realPathOf(a.id, o.source));
     const doc = await readJsonDoc(file);
     if (!hasAt(doc.data, o.jsonPath!)) continue;
     d.ops.push({ type: 'json', file, path: o.jsonPath!, before: { present: true, value: getAt(doc.data, o.jsonPath!) }, after: { present: false } });
@@ -220,9 +231,9 @@ async function planRemoveEntry(ctx: FixContext, d: Draft, a: Asset) {
 
 async function planKeychainMcp(ctx: FixContext, d: Draft, a: Asset, f: Finding) {
   const key = envKey(f)!;
-  const o = editable(a).find((x) => expand(ctx.home, x.source) === expand(ctx.home, f.location ?? '') && x.env?.[key] !== undefined);
+  const o = editable(a).find((x) => expand(ctx.home, realPathOf(a.id, x.source)) === expand(ctx.home, f.location ?? '') && x.env?.[key] !== undefined);
   if (!o) throw new Error('Could not find the config entry holding this secret.');
-  const file = expand(ctx.home, o.source);
+  const file = expand(ctx.home, realPathOf(a.id, o.source));
   const doc = await readJsonDoc(file);
   const entry = getAt(doc.data, o.jsonPath!) as Record<string, unknown> | undefined;
   const env = entry?.env as Record<string, unknown> | undefined;
@@ -334,7 +345,7 @@ async function planRemoveHook(ctx: FixContext, d: Draft, a: Asset) {
   d.title = `Remove the ${a.name} hook`;
   d.summary = `The command stops running automatically. Undo restores it.`;
   for (const o of editable(a)) {
-    const file = expand(ctx.home, o.source);
+    const file = expand(ctx.home, realPathOf(a.id, o.source));
     const doc = await readJsonDoc(file);
     if (!hasAt(doc.data, o.jsonPath!)) continue;
     const array = typeof o.jsonPath![o.jsonPath!.length - 1] === 'number';
@@ -345,12 +356,13 @@ async function planRemoveHook(ctx: FixContext, d: Draft, a: Asset) {
 }
 
 async function planQuarantine(ctx: FixContext, d: Draft, a: Asset) {
-  const from = expand(ctx.home, a.path!);
+  const from = expand(ctx.home, realPathOf(a.id, a.path!));
   await fs.lstat(from);
   d.title = `Quarantine ${a.name}`;
   d.summary = `The ${a.kind} is moved to ~/.ai-bom/quarantine so no agent loads it. Undo moves it back.`;
   d.ops.push({ type: 'move', from });
   describe(d, from, `Move ${path.basename(from)} into quarantine.`);
+  d.warnings.push(QUARANTINE_KEEPS_FILES);
   const o = a.occurrences[0];
   if (o?.project && from.startsWith(o.project + path.sep) && o.project !== ctx.home) d.warnings.push(`This is part of the ${path.basename(o.project)} project; git will show it as deleted.`);
 }
@@ -366,7 +378,7 @@ async function planQuarantineFile(ctx: FixContext, d: Draft, f: Finding) {
   d.summary = 'The transcript is moved to ~/.ai-bom/quarantine, so the agent no longer keeps it where it lives. Undo moves it back.';
   d.ops.push({ type: 'move', from });
   describe(d, from, `Move ${path.basename(from)} into quarantine.`);
-  d.warnings.push('Close the agent first: one that is running may recreate the file or lose the session. A session whose transcript is moved cannot be resumed.', 'The file still holds its secrets inside ~/.ai-bom/quarantine (owner-only) until you delete it there, so rotate them as well.');
+  d.warnings.push('Close the agent first: one that is running may recreate the file or lose the session. A session whose transcript is moved cannot be resumed.', QUARANTINE_KEEPS_FILES);
 }
 
 async function planDisablePlugin(ctx: FixContext, d: Draft, a: Asset) {
@@ -423,7 +435,15 @@ export async function planFix(ctx: FixContext, target: FixTarget, kind?: FixKind
   for (const op of d.ops) if (op.type === 'move') changes.push({ file: tilde(op.from), description: (d.descriptions.get(op.from) ?? []).join(' ') });
   const key = sha256(JSON.stringify({ k, target, ops: d.ops, fileHashes })).slice(0, 16);
   d.manual = d.manual.map(tilde);
-  return { key, kind: k, title: redactText(d.title), summary: d.summary, warnings: [...new Set(d.warnings)], changes, manual: d.manual, ops: d.ops, fileHashes, secrets: d.secrets };
+  // Whatever the fix removes or rewrites is kept in the snapshot as it was, so a secret in it is kept too: say so, whichever fix it is.
+  if (d.ops.some((op) => op.type === 'json' && op.before.present && op.before.value !== undefined && holdsMaskable(op.before.value))) d.warnings.push(SNAPSHOT_SECRET_WARNING);
+  // Output boundary: a file or folder named after a token is shown masked (the ops keep the real paths).
+  const shown = (t: string) => redactText(redactTokens(t));
+  for (const c of changes) {
+    c.file = shown(c.file);
+    c.description = shown(c.description);
+  }
+  return { key, kind: k, title: shown(d.title), summary: shown(d.summary), warnings: [...new Set(d.warnings.map(shown))], changes, manual: d.manual.map(shown), ops: d.ops, fileHashes, secrets: d.secrets };
 }
 
 /** The part of a plan that is safe to show (no ops, no secret values). */
@@ -450,7 +470,9 @@ function applyJsonOps(text: string, ops: Extract<Op, { type: 'json' }>[], _secre
 async function audit(entry: Record<string, unknown>) {
   try {
     await fs.mkdir(dataDir(), { recursive: true, mode: 0o700 });
-    await fs.appendFile(auditFile(), JSON.stringify({ at: new Date().toISOString(), ...entry, ...(typeof entry.title === 'string' ? { title: redactText(entry.title) } : {}) }) + '\n', { mode: 0o600 });
+    const shown = (t: string) => redactText(redactTokens(t));
+    const files = Array.isArray(entry.files) ? { files: entry.files.map((f) => (typeof f === 'string' ? shown(f) : f)) } : {};
+    await fs.appendFile(auditFile(), JSON.stringify({ at: new Date().toISOString(), ...entry, ...(typeof entry.title === 'string' ? { title: shown(entry.title) } : {}), ...files }) + '\n', { mode: 0o600 });
   } catch {
     /* best effort */
   }
@@ -566,7 +588,7 @@ export async function listSnapshots(): Promise<Snapshot[]> {
 }
 
 /** Public view of a snapshot (no stored values). */
-export const publicSnapshot = (s: Snapshot) => ({ id: s.id, createdAt: s.createdAt, title: s.title, kind: s.kind, files: s.files, status: s.status, undoneAt: s.undoneAt });
+export const publicSnapshot = (s: Snapshot) => ({ id: s.id, createdAt: s.createdAt, title: redactText(redactTokens(s.title)), kind: s.kind, files: s.files.map((f) => redactTokens(f)), status: s.status, undoneAt: s.undoneAt });
 
 export async function undoFix(id: string, store?: SecretStore, force = false): Promise<Snapshot> {
   if (!/^[\w-]{1,64}$/.test(id)) throw new Error('Invalid snapshot id');

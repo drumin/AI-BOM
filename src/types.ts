@@ -61,6 +61,10 @@ export interface DeclaredTool {
   params?: ToolParam[];
   /** What the tool's code does, read statically from the server's source (see analysis/tools.ts). */
   behavior?: ToolBehavior;
+  /** Behaviour hints the running server sent for the tool (readOnlyHint, destructiveHint...), from a sandboxed inspection. */
+  annotations?: Record<string, string | number | boolean>;
+  /** Hash (never the text) of what the running server sent for this tool: description, input schema and annotations. Set by a sandboxed inspection. */
+  liveHash?: string;
 }
 
 /** One parameter of a tool's input schema, as far as it could be read. Values are redacted and shortened. */
@@ -310,6 +314,25 @@ export interface Asset {
   usage?: Usage;
   /** Reversible actions `ai-bom fix` can take on the asset itself (remove, quarantine, disable). */
   fixes?: FixKind[];
+  /**
+   * Content fingerprints, hashes only (never the content): `tool:<name>`, `file:<path>`, `script:<path>`,
+   * `command`, `config`, `where`. Used to tell "changed" from "new" in `ai-bom diff` and, for the
+   * server-controlled parts, to hold an approved state (see trust/pins.ts).
+   */
+  hashes?: Record<string, string>;
+  /** Approved-state tracking: what changed since you last approved this asset (`ai-bom pin`). */
+  approval?: Approval;
+}
+
+export interface Approval {
+  /** approved: matches what you approved; changed: differs from it; untracked: you stopped tracking it. */
+  status: 'approved' | 'changed' | 'untracked';
+  /** When it was approved (first seen, or `ai-bom pin`). */
+  since: string;
+  /** Parts (tools, files, hook scripts) that differ from the approved state, in plain words. */
+  changed: string[];
+  added: string[];
+  removed: string[];
 }
 
 export interface Usage {
@@ -478,4 +501,6 @@ export interface Inventory {
   feed?: { generatedAt: string; advisories: number; verified: boolean };
   /** What this scan did not look at, so a clean result is not mistaken for a complete one. */
   coverage?: { gaps: { what: string; why: string }[] };
+  /** Approved-state tracking summary (trust-on-first-use pins; see `ai-bom pin`). */
+  approvals?: { tracked: number; changed: number; untracked: number; adopted: number; note?: string };
 }

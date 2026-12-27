@@ -6,6 +6,7 @@ import type { Asset, DeclaredTool, ToolParam } from './types.js';
 import { toolPoisoning } from './checks/index.js';
 import { paramsFromJsonSchema } from './analysis/schema.js';
 import { redactText } from './util/secrets.js';
+import { shortHash, stableJson } from './util/hash.js';
 import { dataDir, readJsonFile, writeJsonFile } from './util/store.js';
 import { VERSION } from './scan.js';
 
@@ -42,6 +43,10 @@ export interface InspectResult {
     schema?: string;
     /** Names, descriptions, defaults and allowed values read from that schema. */
     params?: ToolParam[];
+    /** Hash of the whole input schema as sent (the stored text above is shortened). */
+    schemaHash?: string;
+    /** Behaviour hints the server sent (readOnlyHint, destructiveHint...). Only simple values are kept. */
+    annotations?: Record<string, string | number | boolean>;
   }[];
   /** Tools the running server exposes that reading its code didn't find. */
   liveOnly: string[];
@@ -119,6 +124,17 @@ export async function localCommand(a: Asset, home: string): Promise<{ command: s
 
 /** Most characters of one tool's input schema that are kept with a stored inspection. */
 const SCHEMA_KEEP = 20_000;
+
+/** Keep the simple values of a tool's annotations (booleans, numbers, short text); anything nested is dropped. */
+function simpleAnnotations(v: unknown): Record<string, string | number | boolean> | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const out: Record<string, string | number | boolean> = {};
+  for (const [k, x] of Object.entries(v as Record<string, unknown>).slice(0, 20)) {
+    if (typeof x === 'boolean' || typeof x === 'number') out[k.slice(0, 40)] = x;
+    else if (typeof x === 'string') out[k.slice(0, 40)] = redactText(x).slice(0, 120);
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 
 const SECRET_DIRS = ['.ssh', '.aws', '.gnupg', '.kube', '.docker', '.config/gh', '.config/gcloud', 'Library/Keychains', 'Library/Application Support/Google/Chrome', 'Library/Application Support/Firefox', 'Library/Cookies'];
 
@@ -208,7 +224,7 @@ export async function inspectLive(a: Asset, home: string, staticTools: DeclaredT
     for (let page = 0, id = 2; page < 10; page++, id++) {
       const res = await request(id, 'tools/list', cursor ? { cursor } : {});
       if (res.error) throw new Error((res.error as { message?: string }).message ?? 'tools/list failed');
-      const r = res.result as { tools?: { name: string; description?: string; inputSchema?: unknown }[]; nextCursor?: string };
+      const r = res.result as { tools?: { name: string; description?: string; inputSchema?: unknown; annotations?: unknown }[]; nextCursor?: string };
       for (const t of r.tools ?? []) {
         const json = JSON.stringify(t.inputSchema ?? {});
         const params = paramsFromJsonSchema(t.inputSchema);
@@ -218,6 +234,8 @@ export async function inspectLive(a: Asset, home: string, staticTools: DeclaredT
           schemaChars: json.length,
           schema: t.inputSchema === undefined ? undefined : redactText(json.length > SCHEMA_KEEP ? `${json.slice(0, SCHEMA_KEEP)}…` : json),
           params: params.length ? params : undefined,
+          schemaHash: t.inputSchema === undefined ? undefined : shortHash(stableJson(t.inputSchema)),
+          annotations: simpleAnnotations(t.annotations),
         });
       }
       cursor = r.nextCursor;

@@ -11,6 +11,15 @@ inputs:
   fail-on:
     description: 'Fail the job when the verdict is at least this bad: dangerous, review or never'
     default: dangerous
+  baseline:
+    description: 'A saved `ai-bom check --json` (or `scan --json`) file from the base branch. When set, the job also reports what is new or changed since it'
+    default: ''
+  baseline-dir:
+    description: 'Alternative to baseline: a second checkout of the base branch (for example actions/checkout with path: base). It is checked first and used as the baseline, so a pull request cannot edit its own baseline'
+    default: ''
+  fail-on-new:
+    description: 'With a baseline, fail the job when the NEW findings alone make the verdict at least this bad: dangerous, review or never'
+    default: never
   sarif-file:
     description: Where to write the SARIF results
     default: ai-bom.sarif
@@ -22,6 +31,9 @@ outputs:
   verdict:
     description: safe, review or dangerous
     value: ${{ steps.check.outputs.verdict }}
+  new-verdict:
+    description: With a baseline, the verdict about new or changed findings only (safe, review or dangerous); empty without one
+    value: ${{ steps.baseline.outputs.verdict }}
 
 runs:
   using: composite
@@ -52,6 +64,37 @@ runs:
       with:
         sarif_file: ${{ inputs.sarif-file }}
         category: ai-bom
+    - name: Compare with baseline
+      id: baseline
+      if: inputs.baseline != '' || inputs.baseline-dir != ''
+      shell: bash
+      env:
+        TARGET: ${{ inputs.path }}
+        BASELINE: ${{ inputs.baseline }}
+        BASELINE_DIR: ${{ inputs.baseline-dir }}
+      run: |
+        set +e
+        if [ -n "$BASELINE_DIR" ]; then
+          BASELINE="$RUNNER_TEMP/ai-bom-baseline.json"
+          node "${{ github.action_path }}/dist/cli.js" check "$BASELINE_DIR" --json > "$BASELINE"
+          code=$?
+          if [ $code -gt 2 ]; then echo "::error::ai-bom could not check the baseline folder (exit $code)"; exit $code; fi
+        fi
+        node "${{ github.action_path }}/dist/cli.js" check "$TARGET" --baseline "$BASELINE"
+        code=$?
+        set -e
+        case $code in 0) v=safe;; 1) v=review;; 2) v=dangerous;; *) echo "::error::ai-bom could not compare with the baseline (exit $code)"; exit $code;; esac
+        echo "verdict=$v" >> "$GITHUB_OUTPUT"
+    - name: Apply fail-on-new
+      if: inputs.baseline != '' || inputs.baseline-dir != ''
+      shell: bash
+      env:
+        VERDICT: ${{ steps.baseline.outputs.verdict }}
+        FAIL_ON_NEW: ${{ inputs.fail-on-new }}
+      run: |
+        if [ "$FAIL_ON_NEW" = "review" ] && [ "$VERDICT" != "safe" ]; then echo "::error::AI-BOM: new or changed findings make the verdict $VERDICT"; exit 1; fi
+        if [ "$FAIL_ON_NEW" = "dangerous" ] && [ "$VERDICT" = "dangerous" ]; then echo "::error::AI-BOM: new or changed findings make the verdict dangerous"; exit 1; fi
+        echo "AI-BOM, new since the baseline: $VERDICT"
     - name: Apply fail-on
       shell: bash
       env:

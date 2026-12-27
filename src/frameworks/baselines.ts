@@ -206,9 +206,9 @@ const CHECKS = {
 
   emergent(e: Evidence): CheckResult {
     const r = CHECKS.securityEval(e);
-    const changed = active(e, rules('TRUST-TOOLS-CHANGED', 'LIVE-DYNAMIC-DESCRIPTIONS'));
-    const ev = ['Tool descriptions are compared between scans (rug pulls), and new assets are flagged.', ...r.evidence.slice(1)];
-    if (changed.length) return { status: 'partial', evidence: [...ev, `${plural(changed.length, 'server')} changed what it tells the model.`], findings: ids(changed), action: 'Review what changed before using those servers again.' };
+    const changed = active(e, rules('TRUST-TOOLS-CHANGED', 'TRUST-CONTENT-CHANGED', 'LIVE-DYNAMIC-DESCRIPTIONS'));
+    const ev = ['Servers\u2019 tools, skills, hooks and instruction files are compared with the state you approved (rug pulls), and new assets are flagged.', ...r.evidence.slice(1)];
+    if (changed.length) return { status: 'partial', evidence: [...ev, `${plural(changed.length, 'item')} changed what it tells the model or does since you approved it.`], findings: ids(changed), action: 'Review what changed, then approve it (`ai-bom pin`) or remove it.' };
     return { ...r, evidence: ev };
   },
 

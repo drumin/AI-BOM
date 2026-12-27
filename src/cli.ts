@@ -11,9 +11,10 @@ import { serve } from './server/serve.js';
 import { severityRank } from './checks/index.js';
 import { addConnector, loadConnectors, markReviewed, PLATFORMS, removeConnector } from './connectors.js';
 import type { FixKind, Inventory, Severity } from './types.js';
-import { addCommand, upgradeCommand, inspectCommand, timelineCommand, incidentCommand, contextCommand, menubarCommand, baselineCommand, checkCommand, stateCommand, explainCommand, fixCommand, guardCommand, reportCommand, snapshotsCommand, triageCommand, undoCommand, updateCommand, watchCommand } from './commands.js';
+import { addCommand, diffCommand, pinCommand, upgradeCommand, inspectCommand, timelineCommand, incidentCommand, contextCommand, menubarCommand, baselineCommand, checkCommand, stateCommand, explainCommand, fixCommand, guardCommand, reportCommand, snapshotsCommand, triageCommand, undoCommand, updateCommand, watchCommand } from './commands.js';
 import { dashboardActions, dashboardDownloads } from './server/actions.js';
 import { defaultTriageFile } from './triage.js';
+import { defaultPinsFile } from './trust/pins.js';
 import { dataDir } from './util/store.js';
 import { doctorScan } from './doctor.js';
 import { tilde as tildePath } from './util/paths.js';
@@ -28,6 +29,15 @@ Usage:
                                git URL, a skill folder, a SKILL.md, or a .zip/.skill download.
                                Nothing is installed or run. (exit 0 safe, 1 review, 2 dangerous; --sarif for CI)
        check --install-hook    Check every project when a Claude Code session starts
+       check --baseline <file> Report only what is new or changed since an earlier \`check --json\` or
+                               \`scan --json\` file (exit code is about the new findings alone;
+                               --fail-on-verdict dangerous|review|never picks what fails)
+  ai-bom diff <old.json> [new.json]  What was added, removed or changed between two saved scans
+                               (one file: against a fresh scan of this computer; --json, --fail-on <sev>)
+  ai-bom pin                   Show what changed since you approved your servers' tools, skills, hooks
+                               and instruction files (first sight counts as approved)
+  ai-bom pin <name|id>         Approve the current version of one (--all approves every changed one)
+  ai-bom unpin <name|id>       Stop tracking one (for something you edit often)
   ai-bom fix                   List findings with an automatic, reversible fix
   ai-bom fix <id|name>         Preview a fix, confirm, apply (--kind <fix>, --dry-run, --yes)
   ai-bom undo [snapshot]       Undo the last (or a given) change made by ai-bom (--force)
@@ -56,7 +66,7 @@ Usage:
        baseline mark <nist|iso> <control> [--na] [--notes "…"]   Answer a control a scan can't check
   ai-bom update                Fetch the latest signed advisory feed
   ai-bom state                 Show what AI-BOM keeps in ~/.ai-bom (muted findings, fixes, history…)
-  ai-bom state export <file>   Back up your triage decisions, connectors and preferences
+  ai-bom state export <file>   Back up your triage decisions, approvals, connectors and preferences
   ai-bom state import <file>   Restore them (merges; --force replaces)
   ai-bom connectors            List the cloud connectors you registered
   ai-bom connectors add <platform> <name> [--access read|read-write] [--notes text]
@@ -136,6 +146,8 @@ async function main() {
       json: { type: 'boolean' },
       cyclonedx: { type: 'string' },
       'fail-on': { type: 'string' },
+      baseline: { type: 'string' },
+      'fail-on-verdict': { type: 'string' },
       port: { type: 'string' },
       'no-open': { type: 'boolean' },
       access: { type: 'string' },
@@ -179,7 +191,7 @@ async function main() {
   if (command === 'snapshots') return snapshotsCommand();
   if (command === 'update') return updateCommand();
   if (command === 'state') return stateCommand(rest, values);
-  const known = ['ui', 'scan', 'doctor', 'report', 'check', 'fix', 'triage', 'watch', 'guard', 'explain', 'add', 'upgrade', 'inspect', 'timeline', 'incident', 'context', 'menubar', 'baseline', 'baselines'];
+  const known = ['ui', 'scan', 'doctor', 'report', 'check', 'fix', 'triage', 'watch', 'guard', 'explain', 'add', 'upgrade', 'inspect', 'timeline', 'incident', 'context', 'menubar', 'baseline', 'baselines', 'pin', 'unpin', 'diff'];
   if (!known.includes(command)) {
     process.stderr.write(`Unknown command "${command}"\n\n${HELP}`);
     process.exit(2);
@@ -203,7 +215,7 @@ async function main() {
     nvdCacheFile: DEFAULT_NVD_CACHE,
     claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || undefined,
     triageFile: defaultTriageFile(),
-    toolHashesFile: path.join(dataDir(), 'tool-hashes.json'),
+    pinsFile: defaultPinsFile(),
     sessionLogs: !values['no-session-logs'],
     toolAnalysis: !values['no-tool-analysis'],
   };
@@ -218,6 +230,8 @@ async function main() {
   if (command === 'fix') return fixCommand(rest, opts, values as { kind?: FixKind; yes?: boolean; 'dry-run'?: boolean });
   if (command === 'triage') return triageCommand(rest, opts, values);
   if (command === 'watch') return watchCommand(opts, values);
+  if (command === 'pin' || command === 'unpin') return pinCommand(rest, opts, values, command);
+  if (command === 'diff') return diffCommand(rest, opts, values);
   if (command === 'explain') return explainCommand(rest, opts, values);
   if (command === 'add') return addCommand(rest, opts, { ...values, project: values.project });
   if (command === 'upgrade') return upgradeCommand(rest, opts, values);

@@ -37,6 +37,8 @@ export function renderSummary(inv: Inventory): string {
     lines.push(`  ${KIND_LABEL[kind].padEnd(20)} ${String(e.total).padStart(4)}${e.fresh ? c('32')(`  (+${e.fresh} new)`) : ''}`);
   }
   if (inv.removed?.length) lines.push(dim(`  ${inv.removed.length} asset(s) removed since last scan`));
+  if (inv.approvals?.changed) lines.push(c('33')(`  ${inv.approvals.changed} changed since you approved ${inv.approvals.changed === 1 ? 'it' : 'them'}: see \`ai-bom pin\``));
+  if (inv.approvals?.note) lines.push(dim(`  ${inv.approvals.note}`));
   lines.push('');
 
   const bySev = new Map<Severity, number>();

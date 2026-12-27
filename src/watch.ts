@@ -2,7 +2,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promises as fs, watch as fsWatch, type FSWatcher } from 'node:fs';
-import type { Inventory } from './types.js';
+import type { Asset, Inventory } from './types.js';
+import { shortHash } from './util/hash.js';
 import { scan, type ScanOptions } from './scan.js';
 import { severityRank } from './checks/index.js';
 import { dataDir, readJsonFile, writeAtomic, writeJsonFile } from './util/store.js';
@@ -17,6 +18,8 @@ import { selfInvocation } from './selfcmd.js';
 interface WatchState {
   assets: string[];
   alerts: string[];
+  /** Assets already reported as changed since approved, with a signature of what differed (so a further change notifies again). */
+  changed?: string[];
   at: string;
 }
 
@@ -29,7 +32,9 @@ export interface Change {
 
 export function diff(inv: Inventory, prev: WatchState | undefined): { changes: Change[]; state: WatchState } {
   const alerts = inv.findings.filter((f) => !f.muted && severityRank(f.severity) <= severityRank('high'));
-  const state: WatchState = { assets: inv.assets.map((a) => a.id), alerts: alerts.map((f) => f.id), at: inv.scannedAt };
+  const drifted = inv.assets.filter((a) => a.approval?.status === 'changed');
+  const signature = (a: Asset) => `${a.id}:${shortHash(...(a.approval?.changed ?? []), '|', ...(a.approval?.added ?? []), '|', ...(a.approval?.removed ?? []))}`;
+  const state: WatchState = { assets: inv.assets.map((a) => a.id), alerts: alerts.map((f) => f.id), changed: drifted.map(signature), at: inv.scannedAt };
   if (!prev) return { changes: [], state };
   const known = new Set(prev.assets);
   const alerted = new Set(prev.alerts);
@@ -44,6 +49,12 @@ export function diff(inv: Inventory, prev: WatchState | undefined): { changes: C
       title: newAssets.length === 1 ? `New ${first.kind.replace('-', ' ')}: ${first.name}` : `${newAssets.length} new AI assets`,
       body: newAssets.length === 1 ? `Added in ${where}` : newAssets.slice(0, 4).map((a) => a.name).join(', '),
     });
+  }
+  // Something you approved is different now. The scan keeps reporting it; a notification goes out once per distinct change.
+  const told = new Set(prev.changed ?? []);
+  for (const a of drifted.filter((x) => !told.has(signature(x))).slice(0, 3)) {
+    const what = [...a.approval!.changed.map((x) => `${x} changed`), ...a.approval!.added.map((x) => `${x} is new`), ...a.approval!.removed.map((x) => `${x} was removed`)];
+    changes.push({ title: `Changed since you approved it: ${a.name}`, body: `${what.slice(0, 3).join(', ')}. Review it, then run: ai-bom pin ${a.name}`.slice(0, 180) });
   }
   for (const f of newAlerts.slice(0, 3)) {
     changes.push({ title: `${f.severity === 'critical' ? 'Critical' : 'High'}: ${f.title}`, body: f.assetId ? `${name.get(f.assetId)?.name ?? ''} — ${f.remediation}`.slice(0, 180) : f.remediation.slice(0, 180) });

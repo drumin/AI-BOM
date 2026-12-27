@@ -1,0 +1,19 @@
+# Hooks for https://pre-commit.com. Use them from your own repository's .pre-commit-config.yaml:
+#
+#   repos:
+#     - repo: https://github.com/drumin/ai-scanner
+#       rev: main
+#       hooks:
+#         - id: ai-bom-check
+#           # Optional: only report what is new since a saved `ai-bom check . --json > .ai-bom-baseline.json`
+#           # args: [--baseline, .ai-bom-baseline.json]
+#
+# The hook runs the `ai-bom` command on your PATH, so install it first (npm install -g ai-bom).
+# Nothing is installed or run from the repository, and nothing leaves your computer.
+- id: ai-bom-check
+  name: AI-BOM check of AI agent configuration
+  description: Checks the MCP servers, hooks, skills and instruction files a commit touches. Blocks the commit when the verdict is "dangerous".
+  entry: ai-bom check . --fail-on-verdict dangerous
+  language: system
+  pass_filenames: false
+  files: '(^|/)(\.mcp\.json|\.claude/|\.cursor/|\.vscode/|AGENTS\.md$|CLAUDE\.md$)'

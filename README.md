@@ -129,7 +129,20 @@ Both are raised to high when that agent runs with approval prompts turned off.
 
 ## Trust signals
 
-- **Offline:** lookalike package names one or two characters away from well-known MCP packages (`TRUST-TYPOSQUAT`). Also "rug pulls": servers whose tool descriptions changed since the last scan (`TRUST-TOOLS-CHANGED`; hashes are kept in `~/.ai-bom/tool-hashes.json`).
+- **Offline:** lookalike package names one or two characters away from well-known MCP packages (`TRUST-TYPOSQUAT`). Also "rug pulls", below.
+- **Approved state ("changed since you approved it").** The first time AI-BOM sees a server's tools, a skill (its `SKILL.md` and every bundled script), an agent or command, a hook (its command and the scripts it runs) or an instruction file (`CLAUDE.md`, `AGENTS.md`, `.cursor/rules`…), it records a hash of each part as the approved state. A later scan that finds something different reports it, and **keeps reporting it on every scan until you approve the new version**, so missing the one scan that showed the change does not hide it:
+  - an MCP server's tools: name, description, parameters, and (after `ai-bom inspect`) the input schema and annotations the running server sends; added and removed tools too (`TRUST-TOOLS-CHANGED`; medium when something changed, low when tools were only added or removed);
+  - skills, agents, commands, hooks and instruction files (`TRUST-CONTENT-CHANGED`; medium, low for instruction files and for removals);
+  - an asset that appears for the first time is *new*, not *changed*: it is taken as approved on that scan. The first scan after upgrading from the old `tool-hashes.json` baseline does the same for everything, with a note.
+
+  ```bash
+  ai-bom pin                  # what changed since you approved it, and what it means
+  ai-bom pin <name|id>        # approve the current version of one (after reading what changed)
+  ai-bom pin --all            # approve every changed item
+  ai-bom unpin <name|id>      # stop tracking one, for a skill or CLAUDE.md you edit all the time
+  ```
+
+  `ai-bom triage accept` on one of these findings also approves the new version, in the terminal and in the dashboard. `watch` sends one notification per distinct change. Only hashes are stored (`~/.ai-bom/pins.json`, never content), and the file is part of `ai-bom state export/import`. A server whose tools cannot be read right now (code not on disk, `--no-tool-analysis`) is skipped, not reported as having lost its tools. Remote servers' tool lists are never fetched, so they are not covered.
 - **Online (`--online`):**
   - npm / PyPI metadata: first publish date, maintainers, source repository, license, build provenance, install scripts and deprecation;
   - whether the server is listed in the **official MCP Registry**, where the publisher proved they own that name.
@@ -277,6 +290,7 @@ ai-bom triage clear <id>
 - Muted findings stay visible under **Muted**, but they don't count toward risk, `--fail-on`, notifications or the headline numbers.
 - Snoozes come back when they expire.
 - A decision is tied to the exact evidence, so a new version or a different token brings the finding back.
+- Accepting a "changed since you approved it" finding also approves the new version (see *Trust signals*).
 - Decisions live in `~/.ai-bom/triage.json`.
 
 ## Pre-flight check for repositories you didn't write
@@ -286,6 +300,8 @@ ai-bom check ~/Downloads/some-repo
 ai-bom check https://github.com/someone/project       # shallow clone to a temp folder
 ai-bom check . --sarif results.sarif                  # for CI
 ai-bom check --install-hook                           # check every project when a Claude Code session starts
+ai-bom check . --json > .ai-bom-baseline.json         # save what is there today ...
+ai-bom check . --baseline .ai-bom-baseline.json       # ... and later report only what is new or changed since
 ```
 
 It scans only the repository's own files, never your user-level config, and runs nothing in it. Remote repositories are cloned shallowly with git hooks, LFS and submodules disabled. You get:
@@ -298,6 +314,27 @@ MCP servers a repository ships and starts by a relative path (`node ./server.js`
 
 With `--install-hook`, Claude Code shows a warning at session start in risky projects and tells the model to treat repository instructions as untrusted.
 
+**Only what is new: `--baseline` and `ai-bom diff`.** An old repository is rarely clean; what matters in a pull request is what it adds. `check --baseline <file>` (a file saved earlier by `check --json` or `scan --json`) reports only assets that are new or changed since then and findings that are new, and the verdict and exit code (0 safe, 1 review, 2 dangerous) are about those alone. `--fail-on-verdict dangerous|review|never` chooses what fails: `dangerous` lets "review" pass. A baseline that is missing or not a scan exits 3. Baselines made in a different checkout still line up: assets match by id, then by kind, name and project-relative path.
+
+```bash
+ai-bom diff old.json new.json            # added, removed and changed assets; new and resolved findings
+ai-bom diff old.json                     # the same, against a fresh scan of this computer
+ai-bom diff old.json new.json --json     # for scripts; --fail-on high exits 1 if a new finding is at least high
+```
+
+"Changed" means the content fingerprint of an asset differs (a skill's bundled script, an instruction file, a hook script, an MCP server's tools or its command, arguments, address or variable *names*). The fingerprints are hashes, and everything else in a saved scan is redacted the same way as in the dashboard, so a baseline file is safe to commit (a test plants fake secrets to prove it). A baseline made by an older AI-BOM has no fingerprints, and `diff` says so.
+
+**Git pre-commit hook.** [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) defines `ai-bom-check`, which runs on commits that touch `.mcp.json`, `.claude/`, `.cursor/`, `.vscode/`, `AGENTS.md` or `CLAUDE.md` and blocks the commit when the verdict is dangerous. It runs the `ai-bom` command on your PATH (install it permanently first):
+
+```yaml
+repos:
+  - repo: https://github.com/drumin/ai-scanner
+    rev: main
+    hooks:
+      - id: ai-bom-check
+        args: [--baseline, .ai-bom-baseline.json]   # optional: only what is new
+```
+
 The dashboard's **Safeguards** tab does the same without a terminal: it checks a folder on this computer, turns the pre-flight hook, the MCP call guard (`ai-bom guard`) and the background watch on or off, and runs diagnostics (`ai-bom doctor`). The two hooks edit Claude Code's `settings.json` through the same undoable snapshots as `fix`. To check a URL, use `ai-bom check <url>` in a terminal.
 
 ## Watch mode and notifications
@@ -308,7 +345,7 @@ ai-bom watch --install          # run in the background: launchd on macOS, a sys
 ai-bom watch --uninstall
 ```
 
-You get a desktop notification when a new MCP server, skill or hook appears, or a new high or critical finding shows up. The first run only records the current state; muted findings never notify.
+You get a desktop notification when a new MCP server, skill or hook appears, when something you approved changes (once per distinct change; see *Trust signals*), or a new high or critical finding shows up. The first run only records the current state; muted findings never notify.
 
 ## Plain-language review (opt-in)
 
@@ -382,7 +419,8 @@ Each rule maps to the [OWASP Top 10 for LLM Applications (2025)](https://genai.o
 | `TOOLCALL-SECRET-SENT`, `TOOLCALL-SUSPICIOUS-DEST`, `TOOLCALL-INJECTION`, `USAGE-UNUSED` | From your session logs (see above) |
 | `MODEL-SERVER-EXPOSED`, `MCP-UNLISTED-RUNNING` | From the running processes and open ports: a model server (Ollama, llama.cpp, LM Studio…) reachable from other computers; a program that looks like an MCP server but is in no config. Read with `ps` and `lsof`, only when scanning this computer's own home folder |
 | `COMBO-LETHAL-TRIFECTA`, `COMBO-SHELL-UNTRUSTED` | Dangerous combinations |
-| `TRUST-*` | Typosquats, rug pulls, install scripts, very new/deprecated packages, no source repository |
+| `TRUST-TOOLS-CHANGED`, `TRUST-CONTENT-CHANGED` | A server's tools, or a skill, agent, command, hook (and its scripts) or instruction file, is different from the version you approved ("rug pull"). Stays until you run `ai-bom pin` |
+| other `TRUST-*` | Typosquats, install scripts, very new/deprecated packages, no source repository |
 | `VULN-KNOWN`, `VULN-POSSIBLE`, `VULN-MALICIOUS` | Known CVEs / malware in the package an MCP server runs |
 | `DEP-VULN`, `DEP-LICENSE` | Vulnerable or strong-copyleft dependencies installed with an MCP server |
 | `LIVE-HIDDEN-TOOLS`, `LIVE-DYNAMIC-DESCRIPTIONS`, `LIVE-NETWORK-AT-START` | What a sandboxed live check found that its files didn’t show |
@@ -425,7 +463,17 @@ The dashboard's **Export** menu offers the same reports. Muted findings appear i
     fail-on: dangerous      # or: review, never
 ```
 
-See [`action.yml`](action.yml) and [`docs/example-workflow.yml`](docs/example-workflow.yml).
+To fail only on what a pull request adds, compare with the base branch (two checkouts, as in the example workflow):
+
+```yaml
+- uses: drumin/ai-scanner@main
+  with:
+    path: head
+    baseline-dir: base      # or baseline: a saved `ai-bom check --json` file
+    fail-on-new: review     # dangerous | review | never (default never); fail-on still covers the whole repository
+```
+
+The `new-verdict` output holds the verdict about new or changed findings only. See [`action.yml`](action.yml) and [`docs/example-workflow.yml`](docs/example-workflow.yml).
 
 Each scan is compared with the previous one, stored in `~/.ai-bom/last-scan.json` (asset IDs and names only). New and removed assets are highlighted, which is how forgotten "shadow AI" shows up over time. Use `--no-history` to turn this off.
 
@@ -443,12 +491,13 @@ Everything you decide or change is saved in **`~/.ai-bom/`** (or `$AI_BOM_HOME`)
 | `history/scans.jsonl` | One line per scan with counts only (assets, active findings by severity, muted, score), shown under **History → Scans** and as the score trend |
 | `inspections.json` | Results of sandboxed live checks (tool names and descriptions only) |
 | `incidents/` | Reports written by incident mode |
-| `last-scan.json`, `tool-hashes.json`, `reviews.json` | Previous scan, tool descriptions for rug-pull detection, cached reviews |
+| `pins.json` | The approved state of servers' tools, skills, hooks and instruction files: hashes only (see *Trust signals*). Part of `state export` |
+| `last-scan.json`, `reviews.json` | Previous scan, cached reviews. (`tool-hashes.json` is the old rug-pull baseline and is no longer used; delete it any time.) |
 | `quarantine/`, `feed/`, `cache/`, `bin/` | Quarantined items, the verified advisory feed, NVD cache, the keychain launcher |
 
 ```bash
 ai-bom state                          # what is stored, how big, and your recent scans
-ai-bom state export ai-bom-state.json # back up triage decisions, connectors and preferences
+ai-bom state export ai-bom-state.json # back up triage decisions, approvals, connectors and preferences
 ai-bom state import ai-bom-state.json # restore on another Mac (merges; --force replaces)
 ```
 

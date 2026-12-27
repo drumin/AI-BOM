@@ -18,3 +18,25 @@ jobs:
       - uses: drumin/ai-scanner@main
         with:
           fail-on: dangerous
+
+  # Only complain about what this pull request adds or changes (new MCP servers, hooks, skills, instruction
+  # files, and the findings they bring), compared with the base branch:
+  new-in-this-pr:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      # Two sibling folders, so neither scan sees the other's files.
+      - uses: actions/checkout@v4
+        with:
+          path: head
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+      - uses: drumin/ai-scanner@main
+        with:
+          path: head
+          baseline-dir: base
+          fail-on-new: review     # dangerous | review | never
+          fail-on: never          # the first job already covers the whole repository
+          upload-sarif: 'false'

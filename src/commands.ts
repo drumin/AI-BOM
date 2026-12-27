@@ -2,12 +2,12 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { promises as fs } from 'node:fs';
-import type { Asset, FixKind, Inventory } from './types.js';
+import type { Asset, FixKind, Inventory, Severity } from './types.js';
 import { scan, type ScanOptions } from './scan.js';
 import { applyFix, FIX_LABEL, listSnapshots, planFix, publicPlan, undoFix, type FixContext } from './fix/index.js';
 import { defaultSecretStore } from './fix/keychain.js';
 import { clearTriage, defaultTriageFile, loadTriage, setTriage } from './triage.js';
-import { preflight, hookMessage } from './preflight.js';
+import { preflight, hookMessage, verdictOf } from './preflight.js';
 import { toSarif } from './reports/sarif.js';
 import { toHtml } from './reports/html.js';
 import { toMarkdown } from './reports/markdown.js';
@@ -19,6 +19,9 @@ import { selfInvocation } from './selfcmd.js';
 import { renderSummary } from './report.js';
 import { setSafeguard } from './safeguards.js';
 import { describeState, exportState, importState, readScans } from './state.js';
+import { approveAssets, approveOnAccept, defaultPinsFile, pinParts, untrackAssets } from './trust/pins.js';
+import { diffInventories, isEmpty, loadInventoryFile, renderDiff, type InventoryLike } from './diff.js';
+import { severityRank } from './checks/index.js';
 
 /** CLI commands beyond scan/ui. Each prints plain text and throws on errors. */
 
@@ -129,6 +132,9 @@ export async function triageCommand(args: string[], opts: ScanOptions, v: { reas
   if (f.length !== 1) throw new Error(f.length ? 'Ambiguous finding id.' : `No finding ${ref}.`);
   const e = await setTriage(file, f[0].id, { status, reason: v.reason, until, ruleId: f[0].ruleId, title: f[0].title });
   console.log(`${f[0].title}: ${e.status}${e.until ? ` until ${e.until.slice(0, 10)}` : ''}.`);
+  // Accepting "changed since you approved it" means you are fine with the new version: approve it too.
+  const approved = status === 'accepted' ? await approveOnAccept(opts.pinsFile, inv, f[0]) : undefined;
+  if (approved) console.log(`Also approved the current version of ${approved.name}, so it is not reported as changed again.`);
 }
 
 export async function reportCommand(opts: ScanOptions, v: { html?: string; sarif?: string; markdown?: string }) {
@@ -157,7 +163,17 @@ async function readStdinJson(): Promise<Record<string, unknown>> {
   }
 }
 
-export async function checkCommand(args: string[], opts: ScanOptions, v: { json?: boolean; sarif?: string; hook?: boolean; 'install-hook'?: boolean; markdown?: string }): Promise<number> {
+const VERDICT_EXIT = { safe: 0, review: 1, dangerous: 2 } as const;
+
+/** Exit code for a verdict. `--fail-on-verdict dangerous` lets "review" pass; `never` never fails. */
+function verdictExit(verdict: keyof typeof VERDICT_EXIT, failOn: string | undefined): number {
+  if (failOn === 'never') return 0;
+  if (failOn === 'dangerous') return verdict === 'dangerous' ? 2 : 0;
+  return VERDICT_EXIT[verdict];
+}
+
+export async function checkCommand(args: string[], opts: ScanOptions, v: { json?: boolean; sarif?: string; hook?: boolean; 'install-hook'?: boolean; markdown?: string; baseline?: string; 'fail-on-verdict'?: string }): Promise<number> {
+  if (v['fail-on-verdict'] && !['review', 'dangerous', 'never'].includes(v['fail-on-verdict'])) throw new Error('--fail-on-verdict must be review, dangerous or never.');
   if (v['install-hook']) {
     const snap = await setSafeguard('preflight', true, opts.claudeConfigDir);
     if (!snap) {
@@ -182,32 +198,52 @@ export async function checkCommand(args: string[], opts: ScanOptions, v: { json?
     return 0;
   }
   const target = args[0] ?? '.';
+  let base: InventoryLike | undefined;
+  if (v.baseline) {
+    try {
+      base = await loadInventoryFile(v.baseline);
+    } catch (e) {
+      console.error(`ai-bom: ${(e as Error).message}`);
+      return 3;
+    }
+  }
   const r = await preflight(target, { online: opts.online, triageFile: opts.triageFile, fetchImpl: opts.fetchImpl });
   try {
-    if (v.sarif) await fs.writeFile(v.sarif, JSON.stringify(toSarif(r.inventory, { baseDir: r.dir }), null, 2));
-    if (v.markdown) await fs.writeFile(v.markdown, toMarkdown(r.inventory, `AI-BOM pre-flight: ${target}`));
-    if (v.json) {
-      process.stdout.write(JSON.stringify({ target, verdict: r.verdict, autorun: r.autorun, findings: r.inventory.findings, assets: r.inventory.assets }, null, 2) + '\n');
+    // With a baseline, only what is new or changed since it is reported, and the verdict is about that alone.
+    const d = base ? diffInventories(base, { assets: r.inventory.assets, findings: r.inventory.findings, root: r.dir }) : undefined;
+    const shown = d ? { ...r.inventory, findings: d.findings.new } : r.inventory;
+    const verdict = d ? verdictOf(d.findings.new) : r.verdict;
+    if (v.sarif) await fs.writeFile(v.sarif, JSON.stringify(toSarif(shown, { baseDir: r.dir }), null, 2));
+    if (v.markdown) await fs.writeFile(v.markdown, toMarkdown(shown, `AI-BOM pre-flight: ${target}${d ? ' (new or changed since the baseline)' : ''}`));
+    if (v.json && d) {
+      process.stdout.write(JSON.stringify({ target, baseline: v.baseline, verdict, root: r.dir, assets: { added: d.assets.added, changed: d.assets.changed }, findings: d.findings.new, notes: d.notes }, null, 2) + '\n');
+    } else if (v.json) {
+      process.stdout.write(JSON.stringify({ target, root: r.dir, verdict: r.verdict, autorun: r.autorun, findings: r.inventory.findings, assets: r.inventory.assets }, null, 2) + '\n');
     } else {
-      const label = r.verdict === 'dangerous' ? red(bold('DANGEROUS')) : r.verdict === 'review' ? yellow(bold('REVIEW')) : green(bold('SAFE'));
-      console.log(`${bold('Pre-flight check:')} ${target}  →  ${label}\n`);
-      if (r.autorun.length) {
-        console.log(bold('What this repository sets up for your AI tools:'));
-        for (const x of r.autorun) console.log(`  • ${x}`);
-        console.log('');
-      } else console.log(dim('It does not configure any hooks, MCP servers or auto-run tasks.\n'));
-      const active = r.inventory.findings.filter((f) => !f.muted);
-      if (active.length) {
-        console.log(bold('Findings:'));
-        for (const f of active) console.log(`  ${f.severity.toUpperCase().padEnd(8)} ${f.title}${f.location ? dim(` — ${f.location}`) : ''}${f.evidence ? `\n           ${dim(f.evidence)}` : ''}`);
+      const label = verdict === 'dangerous' ? red(bold('DANGEROUS')) : verdict === 'review' ? yellow(bold('REVIEW')) : green(bold('SAFE'));
+      if (d) {
+        console.log(`${bold('Pre-flight check:')} ${target}, compared with ${v.baseline}  →  ${label}\n`);
+        console.log(isEmpty({ ...d, assets: { ...d.assets, removed: [] }, findings: { new: d.findings.new, resolved: [] } }) ? dim('Nothing new or changed since the baseline.') : renderDiff(d, { onlyNew: true, style: { bold, dim, red, green, yellow } }));
+      } else {
+        console.log(`${bold('Pre-flight check:')} ${target}  →  ${label}\n`);
+        if (r.autorun.length) {
+          console.log(bold('What this repository sets up for your AI tools:'));
+          for (const x of r.autorun) console.log(`  • ${x}`);
+          console.log('');
+        } else console.log(dim('It does not configure any hooks, MCP servers or auto-run tasks.\n'));
+        const active = r.inventory.findings.filter((f) => !f.muted);
+        if (active.length) {
+          console.log(bold('Findings:'));
+          for (const f of active) console.log(`  ${f.severity.toUpperCase().padEnd(8)} ${f.title}${f.location ? dim(` — ${f.location}`) : ''}${f.evidence ? `\n           ${dim(f.evidence)}` : ''}`);
+        }
+        const kinds = r.inventory.assets.filter((a) => ['skill', 'agent', 'command', 'instructions'].includes(a.kind));
+        if (kinds.length) console.log(dim(`\nAlso brings ${kinds.length} skill/agent/command/instruction file(s) your agent will read.`));
       }
-      const kinds = r.inventory.assets.filter((a) => ['skill', 'agent', 'command', 'instructions'].includes(a.kind));
-      if (kinds.length) console.log(dim(`\nAlso brings ${kinds.length} skill/agent/command/instruction file(s) your agent will read.`));
     }
+    return verdictExit(verdict, v['fail-on-verdict']);
   } finally {
     await r.cleanup();
   }
-  return r.verdict === 'dangerous' ? 2 : r.verdict === 'review' ? 1 : 0;
 }
 
 export async function guardCommand(v: { install?: boolean; uninstall?: boolean }, opts: ScanOptions) {
@@ -537,3 +573,87 @@ export async function baselineCommand(rest: string[], opts: ScanOptions, v: { js
     if (c.status === 'manual') console.log(dim(`                 ${c.hint ?? c.ask} Mark it: ai-bom baseline mark ${which === 'nist-ai-rmf' ? 'nist' : 'iso'} "${c.id}" [--na] --notes "…"`));
   }
 }
+
+/* ---------------- Approved state: pin / unpin ---------------- */
+
+/** Find assets by id, id prefix, name, or the id of a finding about them. */
+function resolveAssets(inv: Inventory, ref: string): Asset[] {
+  const byId = inv.assets.filter((a) => a.id === ref || (ref.includes(':') && a.id.startsWith(ref)));
+  if (byId.length) return byId;
+  const f = inv.findings.filter((x) => x.id.startsWith(ref) && x.assetId);
+  if (f.length === 1) return inv.assets.filter((a) => a.id === f[0].assetId);
+  const lower = ref.toLowerCase();
+  const byName = inv.assets.filter((a) => a.name === ref || a.name.toLowerCase() === lower);
+  // A desktop extension and the MCP server inside it share a name; only the server has tools to track.
+  const tracked = byName.filter((a) => Object.keys(pinParts(a)).length > 0 || a.approval);
+  return byName.length > 1 && tracked.length ? tracked : byName;
+}
+
+const describeApproval = (a: Asset): string[] => [
+  ...(a.approval?.changed ?? []).map((x) => `${x} changed`),
+  ...(a.approval?.added ?? []).map((x) => `${x} is new`),
+  ...(a.approval?.removed ?? []).map((x) => `${x} was removed`),
+];
+
+export async function pinCommand(args: string[], opts: ScanOptions, v: { all?: boolean }, mode: 'pin' | 'unpin' = 'pin') {
+  const file = opts.pinsFile ?? defaultPinsFile();
+  const inv = await scan({ ...opts, pinsFile: file, historyFile: undefined, sessionLogs: false, recordAs: undefined });
+  const ref = args[0];
+  if (mode === 'unpin') {
+    if (!ref) throw new Error('Usage: ai-bom unpin <server | skill | hook | file name or id>');
+    const found = resolveAssets(inv, ref);
+    if (!found.length) throw new Error(`Nothing called "${ref}". Run \`ai-bom pin\` to list what AI-BOM tracks.`);
+    const done = await untrackAssets(file, found);
+    for (const d of done) console.log(`Stopped tracking ${bold(d.name)}. It will not be reported as changed. Start again with: ai-bom pin ${d.name}`);
+    return;
+  }
+  const tracked = inv.assets.filter((a) => Object.keys(pinParts(a)).length > 0 || a.approval);
+  const changed = tracked.filter((a) => a.approval?.status === 'changed');
+  if (v.all) {
+    if (!changed.length) return console.log('Nothing has changed since you approved it. Nothing to approve.');
+    await approveAssets(file, changed);
+    for (const a of changed) console.log(`${green('Approved')} ${bold(a.name)}  ${dim(describeApproval(a).slice(0, 4).join('; '))}`);
+    return console.log(dim(`\n${changed.length} approved. Each new state is now the one AI-BOM compares with.`));
+  }
+  if (ref) {
+    const found = resolveAssets(inv, ref);
+    if (!found.length) throw new Error(`Nothing called "${ref}". Run \`ai-bom pin\` to list what AI-BOM tracks.`);
+    if (found.length > 1) throw new Error(`"${ref}" matches ${found.length} things (${found.map((a) => a.id).join(', ')}). Use the id of the one you mean.`);
+    const a = found[0];
+    if (!Object.keys(pinParts(a)).length && a.kind !== 'mcp-server') throw new Error(`${a.name} has nothing AI-BOM can fingerprint (no readable files, tools or scripts).`);
+    const [r] = await approveAssets(file, [a]);
+    const what = describeApproval(a);
+    console.log(`${green('Approved')} ${bold(a.name)}${r.changed && what.length ? `: ${what.slice(0, 6).join('; ')}` : ''}`);
+    console.log(dim(r.parts ? `${r.parts} part${r.parts === 1 ? '' : 's'} recorded (hashes only). It is reported again if any of them changes.` : 'No tools could be read for this server yet, so nothing is recorded; it will be recorded when they can.'));
+    return;
+  }
+  // Overview
+  console.log(bold('Approved state') + dim('  (what AI-BOM compares with; hashes only)\n'));
+  if (inv.approvals?.note) console.log(yellow(inv.approvals.note) + '\n');
+  if (!tracked.length) return console.log('Nothing to track yet: no MCP server tools, skills, hooks or instruction files were found.');
+  const untracked = tracked.filter((a) => a.approval?.status === 'untracked');
+  console.log(`${tracked.length - changed.length - untracked.length} match what you approved · ${changed.length ? red(`${changed.length} changed`) : '0 changed'}${untracked.length ? ` · ${untracked.length} not tracked` : ''}`);
+  for (const a of changed) {
+    console.log(`\n  ${red('changed')}  ${bold(a.name)} ${dim(`(${a.kind}, approved ${a.approval!.since.slice(0, 10)})`)}`);
+    for (const x of describeApproval(a).slice(0, 8)) console.log(dim(`           ${x}`));
+  }
+  if (changed.length) console.log(`\nAfter reading what changed: ${bold('ai-bom pin <name>')} to approve one, ${bold('ai-bom pin --all')} to approve all of them.`);
+  else console.log(dim('\nApprove a new version with: ai-bom pin <name>. Stop tracking something you edit often with: ai-bom unpin <name>.'));
+}
+
+/* ---------------- diff ---------------- */
+
+export async function diffCommand(args: string[], opts: ScanOptions, v: { json?: boolean; 'fail-on'?: string }) {
+  if (!args.length || args.length > 2) throw new Error('Usage: ai-bom diff <old.json> [new.json]\n  Make the files with `ai-bom scan --json <file>` or `ai-bom check --json > <file>`.\n  With one file, it is compared with a fresh scan of this computer.');
+  const before = await loadInventoryFile(args[0]);
+  const after = args[1] ? await loadInventoryFile(args[1]) : await scan({ ...opts, pinsFile: undefined, historyFile: undefined, recordAs: undefined });
+  const d = diffInventories(before, after);
+  if (v.json) process.stdout.write(JSON.stringify({ old: args[0], new: args[1] ?? 'a fresh scan of this computer', ...d }, null, 2) + '\n');
+  else {
+    console.log(`${bold('Compared')} ${args[0]} ${dim('→')} ${args[1] ?? 'a fresh scan of this computer'}\n`);
+    console.log(renderDiff(d, { style: { bold, dim, red, green, yellow } }));
+  }
+  const failOn = v['fail-on'] as Severity | undefined;
+  if (failOn && d.findings.new.some((f) => severityRank(f.severity) <= severityRank(failOn))) process.exitCode = 1;
+}
+

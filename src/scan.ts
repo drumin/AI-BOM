@@ -11,7 +11,9 @@ import { analyzeEndpoint, liveEndpoint, type EndpointReader } from './analysis/e
 import { contextCost } from './analysis/context.js';
 import { installedDependencies } from './deps.js';
 import { loadInspections } from './inspect.js';
-import { assessTrust, checkToolChanges } from './trust/index.js';
+import { assessTrust } from './trust/index.js';
+import { fingerprintAssets } from './trust/content.js';
+import { checkApprovals } from './trust/pins.js';
 import { feedAgeHours, loadCachedFeed, mergeAdvisories, updateFeed, type BytesFetch } from './feed/index.js';
 import { applySessions, readSessions } from './sessions.js';
 import { applyTriage, loadTriage } from './triage.js';
@@ -29,6 +31,7 @@ import { dataDir } from './util/store.js';
 import { recordScan } from './state.js';
 import { computeScore } from './score.js';
 import { redactArgs, redactRecord, redactText, redactUrl } from './util/secrets.js';
+import { shortHash, stableJson } from './util/hash.js';
 
 export const VERSION = '0.3.0';
 
@@ -101,8 +104,11 @@ export interface ScanOptions {
   feedFetch?: BytesFetch;
   /** Append a counts-only summary of this scan to the scan history, labelled with this source. */
   recordAs?: string;
-  /** Where tool-description hashes are kept to spot servers that change their tools ("rug pulls"). */
-  toolHashesFile?: string;
+  /**
+   * Where the approved state of servers' tools, skills, hooks and instruction files is kept (hashes only), to report
+   * anything that changed after you approved it ("rug pulls"); undefined disables it. See `ai-bom pin`.
+   */
+  pinsFile?: string;
 }
 
 export { DEFAULT_CONNECTORS_FILE };
@@ -240,7 +246,13 @@ export async function scan(opts: ScanOptions = {}): Promise<Inventory> {
     a.mcp.live = { at: r.at, sandbox: r.sandbox, ok: r.ok, error: r.error, tools: r.tools.length, liveOnly: r.liveOnly, changedDescriptions: r.changedDescriptions, networkAttempts: r.networkAttempts };
     const known = new Set((a.mcp.tools ?? []).map((t) => t.name));
     const hadStatic = known.size > 0;
-    for (const t of r.tools) if (!known.has(t.name)) (a.mcp.tools ??= []).push({ name: t.name, description: t.description, ...(t.params?.length ? { params: t.params } : {}) });
+    for (const t of r.tools) {
+      // What the running server sent (description, input schema, annotations) is kept as a hash next to the code-based entry.
+      const liveHash = shortHash(stableJson([t.description ?? '', t.schemaHash ?? (t.schema ? shortHash(t.schema) : ''), t.annotations ?? {}]));
+      const declared = a.mcp.tools?.find((x) => x.name === t.name);
+      if (declared) declared.liveHash = liveHash;
+      else (a.mcp.tools ??= []).push({ name: t.name, description: t.description, ...(t.params?.length ? { params: t.params } : {}), ...(t.annotations ? { annotations: t.annotations } : {}), liveHash });
+    }
     const loc = a.occurrences[0]?.source;
     if (hadStatic && r.liveOnly.length) f.add('LIVE-HIDDEN-TOOLS', 'medium', { asset: a, location: loc, evidence: r.liveOnly.slice(0, 8).join(', ') });
     if (r.changedDescriptions.length) f.add('LIVE-DYNAMIC-DESCRIPTIONS', 'medium', { asset: a, location: loc, evidence: r.changedDescriptions.slice(0, 8).join(', ') });
@@ -267,7 +279,8 @@ export async function scan(opts: ScanOptions = {}): Promise<Inventory> {
       if (r.error && vulnCheck) vulnCheck.errors.push(`Dependencies of ${a.name}: ${r.error}`);
     }
   }
-  if (opts.toolHashesFile) await checkToolChanges(col, f, opts.toolHashesFile);
+  await fingerprintAssets(col);
+  const approvals = opts.pinsFile ? await checkApprovals(col, f, opts.pinsFile, { toolAnalysis: opts.toolAnalysis }) : undefined;
   const trustErrors = await assessTrust(col, f, { online: opts.online, fetchImpl: opts.online ? (opts.fetchImpl ?? (fetch as unknown as Fetch)) : undefined });
   if (vulnCheck && trustErrors.length) vulnCheck.errors.push(...trustErrors.slice(0, 5));
   checkShadowing(col, f);
@@ -304,6 +317,7 @@ export async function scan(opts: ScanOptions = {}): Promise<Inventory> {
     feed: feed ? { generatedAt: feed.generatedAt, advisories: feed.advisories.length, verified: true } : undefined,
     trace: opts.trace ? col.trace : undefined,
     coverage: { gaps: coverageGaps(gaps, opts, col.errors.length) },
+    approvals,
   };
 
   // Triage, then risk: muted findings don't count toward an asset's risk.

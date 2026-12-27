@@ -2,6 +2,8 @@ import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import type { Inventory, Severity } from './types.js';
 import { cleanTriageEntries } from './triage.js';
+import { cleanPins } from './trust/pins.js';
+import { HASH_VERSION } from './trust/content.js';
 import { dataDir, readJsonFile, writeAtomic, writeJsonFile } from './util/store.js';
 
 /**
@@ -16,7 +18,8 @@ import { dataDir, readJsonFile, writeAtomic, writeJsonFile } from './util/store.
  *   activity-mutes.json  kinds of flagged steps you stopped flagging in Activity
  *   history/scans.jsonl  one summary line per scan (counts only), for trends
  *   last-scan.json     asset ids of the previous scan ("new since last scan")
- *   tool-hashes.json   tool descriptions per server (rug-pull detection)
+ *   pins.json          approved state (hashes only) of servers' tools, skills, hooks, instruction files
+ *   tool-hashes.json   old rug-pull baseline, no longer used (safe to delete)
  *   reviews.json       cached plain-language reviews
  *   quarantine/        skills/agents/commands you quarantined
  *   feed/, cache/      signed advisory feed and NVD responses
@@ -170,7 +173,8 @@ const DESCRIBE: [string, string][] = [
   ['activity-mutes.json', 'Kinds of flagged steps you stopped flagging in Activity'],
   ['history/scans.jsonl', 'One summary per scan (counts only)'],
   ['last-scan.json', 'Previous scan, for "new since last scan"'],
-  ['tool-hashes.json', 'Tool descriptions per server (rug-pull detection)'],
+  ['pins.json', 'Approved state (hashes only) of tools, skills, hooks and instruction files (rug-pull detection)'],
+  ['tool-hashes.json', 'Old rug-pull baseline, no longer used (safe to delete)'],
   ['reviews.json', 'Cached plain-language reviews'],
   ['quarantine', 'Quarantined skills, agents and commands'],
   ['feed', 'Verified advisory feed'],
@@ -213,7 +217,7 @@ interface Backup {
 }
 
 /** The small, hand-made state worth carrying to another machine (no secrets, no caches). */
-const PORTABLE = ['triage.json', 'connectors.json', 'preferences.json', 'attestations.json', 'activity-mutes.json'];
+const PORTABLE = ['triage.json', 'connectors.json', 'preferences.json', 'attestations.json', 'activity-mutes.json', 'pins.json'];
 
 export async function exportState(file: string): Promise<string[]> {
   const files: Record<string, unknown> = {};
@@ -225,7 +229,7 @@ export async function exportState(file: string): Promise<string[]> {
   return Object.keys(files);
 }
 
-/** Restore a backup. Triage decisions and connectors are merged; existing entries win unless `replace`. */
+/** Restore a backup. Triage decisions, approvals and connectors are merged; existing entries win unless `replace`. */
 export async function importState(file: string, replace = false): Promise<string[]> {
   const b = await readJsonFile<Backup>(file);
   if (!b || b.kind !== 'ai-bom-state' || typeof b.files !== 'object') throw new Error(`${file} is not an ai-bom state export.`);
@@ -239,6 +243,11 @@ export async function importState(file: string, replace = false): Promise<string
     if (n === 'triage.json') {
       const clean = cleanTriageEntries(incoming.entries);
       merged = { version: 1, entries: replace ? clean : { ...clean, ...cleanTriageEntries(current.entries) } };
+    } else if (n === 'pins.json') {
+      // Approvals only carry over when they were made with the same hashing; existing approvals win unless `replace`.
+      if (incoming.hashVersion !== HASH_VERSION) continue;
+      const clean = cleanPins(incoming.pins);
+      merged = { version: 2, hashVersion: HASH_VERSION, pins: replace ? clean : { ...clean, ...cleanPins(current.pins) } };
     } else if (!replace && n === 'attestations.json') {
       merged = { version: 1, entries: { ...(incoming.entries as object), ...(current.entries as object) } };
     } else if (!replace && n === 'connectors.json') {

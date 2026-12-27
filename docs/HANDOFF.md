@@ -117,6 +117,14 @@ Gotchas found the hard way: several short class names are global (`.ring`, `.mor
 
 Known and left alone: dimmed map cards (`.ccard.faded`, opacity 0.42) fail color contrast while another card is hovered; toasts still use keyframes; `.expander` and `.finding-wrap` animate `grid-template-rows`. Not checked: motion at 10% speed, 200% zoom, the sticky map titles while scrolled, RTL.
 
+## Approved state and baseline diffs (added 2026-12-27)
+
+- **Pins** (`src/trust/pins.ts`, `content.ts`): trust on first use. `fingerprintAssets` (always runs in `scan`) puts `Asset.hashes` on MCP servers (`tool:<name>`, `live:<name>` from `inspect`, `config`, `where`), skills/agents/commands/instructions (`file:<rel path>`), hooks (`command`, `script:<~ path>`). Only `tool: live: file: script: command` are "pin parts"; `config`/`where` are your own settings and feed only `diff`. `checkApprovals` adopts unseen assets, never overwrites an approval, and reports `TRUST-TOOLS-CHANGED` (servers) / `TRUST-CONTENT-CHANGED` (everything else) on every scan until `ai-bom pin`. Stored in `pins.json` (hashes only, in `state export/import`, validated by `cleanPins`). **Bump `HASH_VERSION` whenever the way a part is read or hashed changes** (for example better parameter extraction), otherwise every asset looks changed; a mismatch re-adopts everything and keeps "unpin" choices. The old `tool-hashes.json` is ignored (first scan adopts, with a note) and never deleted.
+- Skipped on purpose: MCP servers with no readable tools (code not on disk, `--no-tool-analysis`) are not evaluated, so they are not reported as "all tools removed"; `live:` parts first seen after an `inspect` are adopted silently; plugins/extensions are not hashed themselves (their bundled skills, hooks and servers are); remote servers' tool lists are never fetched.
+- **Diff** (`src/diff.ts`): `ai-bom diff`, and `check --baseline` (verdict and exit code about new findings only; `--fail-on-verdict`; exit 3 for an unusable baseline). Assets match by id, then kind + name + project-relative path, so baselines survive a different checkout. Action inputs `baseline`, `baseline-dir`, `fail-on-new`; `.pre-commit-hooks.yaml` uses `language: system` (needs `ai-bom` on PATH; the repo is not buildable by pre-commit's node installer because `dist/` is not committed).
+- One-arg `ai-bom diff <old.json>` compares with a fresh scan: `last-scan.json` only keeps ids and names (and is overwritten on every scan), so there is no useful stored "latest scan" to diff against.
+- Not done: dashboard UI for "changed since approved" (it shows as an ordinary finding; accepting it in the dashboard approves it); SPDX/VEX.
+
 ## Open items and ideas
 
 - The user asked "I do not see any Governance tab?". The tab is called **Baselines** (between Findings and Activity). Offer to rename it to "Governance" if they prefer.

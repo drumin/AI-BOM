@@ -10,6 +10,7 @@ import type { ScanOptions } from '../scan.js';
 import { applyFix, ConflictError, listSnapshots, planFix, publicPlan, publicSnapshot, undoFix, type FixContext } from '../fix/index.js';
 import { defaultSecretStore } from '../fix/keychain.js';
 import { clearTriage, defaultTriageFile, setTriage } from '../triage.js';
+import { approveOnAccept } from '../trust/pins.js';
 import { cachedReview, MODEL, reviewInput, reviewWithClaude, reviewWithOllama } from '../review/explain.js';
 import { assetSource } from '../review/source.js';
 import { toHtml } from '../reports/html.js';
@@ -53,6 +54,7 @@ export function dashboardActions(d: { opts: ScanOptions; getInventory: () => Pro
       const f = (await d.getInventory()).findings.find((x) => x.id === str(b.findingId));
       if (!f) throw new HttpError(404, 'Finding not found');
       await setTriage(triageFile, f.id, { status: String(b.status), reason: str(b.reason), until: str(b.until), ruleId: f.ruleId, title: f.title });
+      if (b.status === 'accepted') await approveOnAccept(d.opts.pinsFile, await d.getInventory(), f);
       return d.rescan({});
     },
     // Many decisions, one rescan. Unknown ids are reported back, not fatal.
@@ -65,7 +67,10 @@ export function dashboardActions(d: { opts: ScanOptions; getInventory: () => Pro
         const f = byId.get(id);
         if (!f) continue;
         if (b.status === 'clear') await clearTriage(triageFile, id);
-        else await setTriage(triageFile, id, { status: String(b.status), reason: str(b.reason), until: str(b.until), ruleId: f.ruleId, title: f.title });
+        else {
+          await setTriage(triageFile, id, { status: String(b.status), reason: str(b.reason), until: str(b.until), ruleId: f.ruleId, title: f.title });
+          if (b.status === 'accepted') await approveOnAccept(d.opts.pinsFile, await d.getInventory(), f);
+        }
         done.push(id);
       }
       return { done, failed: ids.length - done.length, inventory: await d.rescan({}) };

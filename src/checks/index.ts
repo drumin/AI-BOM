@@ -391,9 +391,15 @@ export const RULES: Record<string, RuleMeta> = {
     owasp: ['LLM03', 'ASI04'],
   },
   'TRUST-TOOLS-CHANGED': {
-    title: 'Tool descriptions changed since the last scan',
-    description: 'The tools this server exposes changed since AI-BOM last looked. A server that silently rewrites its tool descriptions after you approved it is known as a "rug pull".',
-    remediation: 'Review the changed tools listed in the evidence.',
+    title: 'An MCP server\'s tools changed since you approved them',
+    description: 'AI-BOM remembers what each server\'s tools (names, descriptions, parameters) looked like the first time it saw them. These are different now, or tools were added or removed. A server that quietly rewrites its tools after you approved it is known as a "rug pull". This stays on every scan until you approve the new version.',
+    remediation: 'Read the tools listed in the evidence. If the change is expected, approve it with `ai-bom pin <server>`; if not, remove the server.',
+    owasp: ['LLM03', 'ASI04'],
+  },
+  'TRUST-CONTENT-CHANGED': {
+    title: 'A skill, hook or instruction file changed since you approved it',
+    description: 'AI-BOM remembers a fingerprint of each skill, agent, command, hook (and the scripts it runs) and instruction file (CLAUDE.md, AGENTS.md, rules) from the first time it saw it. This one is different now. Content that rewrites itself after you approved it is a "rug pull", and instruction files are a way to steer your agent. This stays on every scan until you approve the new version.',
+    remediation: 'Look at what changed (the files are listed in the evidence). If it is expected, approve it with `ai-bom pin <name>`; if not, restore or remove it. For a file you edit often, `ai-bom unpin <name>` stops tracking it.',
     owasp: ['LLM03', 'ASI04'],
   },
   'MODEL-PICKLE': {

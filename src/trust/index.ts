@@ -3,14 +3,12 @@ import type { Asset, TrustInfo } from '../types.js';
 import type { Findings } from '../checks/index.js';
 import { checkable, type Fetch } from '../vulns/index.js';
 import { normalizePypi } from '../vulns/installed.js';
-import { shortHash } from '../util/hash.js';
-import { readJsonFile, writeJsonFile } from '../util/store.js';
 
 /**
  * Trust signals for the packages MCP servers run.
  *
- * Offline:  lookalike (typosquat) names, and "rug pulls": tool descriptions
- *           that changed since the last scan.
+ * Offline:  lookalike (typosquat) names. ("Rug pulls", things that changed
+ *           after you approved them, are checked in pins.ts.)
  * Online:   npm / PyPI metadata (age, maintainers, source repository, build
  *           provenance, install scripts, deprecation, license) and whether
  *           the server is listed in the official MCP Registry. Only package
@@ -58,37 +56,6 @@ export function lookalike(name: string): string | undefined {
     if (ws && ns && wn === nn && ns !== ws && levenshtein(ns, ws, 3) <= 3) return w;
   }
   return undefined;
-}
-
-/* ---------------- Rug pulls ---------------- */
-
-interface ToolHashes {
-  version: 1;
-  servers: Record<string, Record<string, string>>;
-}
-
-export async function checkToolChanges(col: Collector, f: Findings, file: string): Promise<void> {
-  const stored = (await readJsonFile<ToolHashes>(file)) ?? { version: 1, servers: {} };
-  const next: ToolHashes = { version: 1, servers: { ...stored.servers } };
-  for (const a of col.assets.values()) {
-    const tools = a.mcp?.tools;
-    if (a.kind !== 'mcp-server' || !tools?.length) continue;
-    const now = Object.fromEntries(tools.map((t) => [t.name, shortHash(t.name, t.description ?? '')]));
-    const before = stored.servers[a.id];
-    next.servers[a.id] = now;
-    if (!before) continue;
-    const changed = Object.keys(now).filter((n) => before[n] && before[n] !== now[n]);
-    const added = Object.keys(now).filter((n) => !before[n]);
-    if (!changed.length && !added.length) continue;
-    const list = [...changed.map((n) => `${n} (description changed)`), ...added.map((n) => `${n} (new)`)];
-    a.trust = { ...(a.trust ?? { level: 'unknown', notes: [] }), toolsChanged: list };
-    f.add('TRUST-TOOLS-CHANGED', changed.length ? 'medium' : 'low', { asset: a, location: a.occurrences[0]?.source, evidence: list.slice(0, 6).join(', ') });
-  }
-  try {
-    await writeJsonFile(file, next);
-  } catch {
-    /* read-only home: skip */
-  }
 }
 
 /* ---------------- Registry metadata ---------------- */

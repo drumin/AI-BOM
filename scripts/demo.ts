@@ -37,7 +37,7 @@ const base: ScanOptions = {
   projects: [fx.project, fx.scratch],
   connectorsFile: fx.connectorsFile,
   triageFile: path.join(process.env.AI_BOM_HOME, 'triage.json'),
-  toolHashesFile: path.join(process.env.AI_BOM_HOME, 'tool-hashes.json'),
+  pinsFile: path.join(process.env.AI_BOM_HOME, 'pins.json'),
   recordAs: 'demo',
 };
 let online = false;

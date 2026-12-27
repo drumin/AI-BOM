@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { Collector } from '../collector.js';
 import type { Asset, ClientId, Reach } from '../types.js';
 import type { Findings } from '../checks/index.js';
-import { isObject } from '../util/fs.js';
+import { asStringArray, isObject } from '../util/fs.js';
 import { classifySecret } from '../util/secrets.js';
 
 /**
@@ -111,6 +111,34 @@ export function reachOf(a: Asset, home: string): Reach | undefined {
   return r;
 }
 
+/**
+ * Tools an agent has built in, apart from any MCP server: reaching the web (content others wrote, and a way to send a
+ * request out) and running shell commands (read any file, send it anywhere). With prompts on, each use is your call, so
+ * they only count as legs once approvals are off or an allow rule pre-approves them.
+ */
+const BUILTIN: Partial<Record<ClientId, { web?: string; shell?: string }>> = {
+  'claude-code': { web: 'WebFetch / WebSearch', shell: 'Bash' },
+  codex: { web: 'web search', shell: 'shell' },
+  'gemini-cli': { web: 'web_fetch / google_web_search', shell: 'run_shell_command' },
+  vscode: { web: 'fetch', shell: 'terminal' },
+  cursor: { web: 'web search', shell: 'terminal' },
+  windsurf: { web: 'web search', shell: 'terminal' },
+  cline: { web: 'browser_action', shell: 'execute_command' },
+  'roo-code': { web: 'browser_action', shell: 'execute_command' },
+  'kilo-code': { web: 'browser_action', shell: 'execute_command' },
+  opencode: { web: 'webfetch', shell: 'bash' },
+  'copilot-cli': { web: 'web_fetch', shell: 'shell' },
+};
+
+/** Claude Code allow rules that pre-approve a whole built-in tool. */
+const ALLOW_WEB = /^(WebFetch|WebSearch)(\(\*?\))?$/;
+const ALLOW_SHELL = /^Bash(\(\*?(:\*)?\))?$/;
+
+interface Leg {
+  id: string;
+  name: string;
+}
+
 const LEG: Record<Trait, string> = { 'private-data': 'reads private data', 'untrusted-input': 'reads content others wrote', exfiltration: 'can send data out', shell: 'runs commands' };
 
 export function analyzeReach(col: Collector, f: Findings): void {
@@ -122,9 +150,21 @@ export function analyzeReach(col: Collector, f: Findings): void {
 
   // Agents that run without approval prompts make every combination worse.
   const bypass = new Set<ClientId>();
+  const preApproved = new Map<ClientId, Set<'web' | 'shell'>>();
   for (const d of col.settings) {
     const perms = isObject(d.data.permissions) ? d.data.permissions : undefined;
     if (perms?.defaultMode === 'bypassPermissions' || d.data.skipDangerousModePermissionPrompt === true) bypass.add(d.client);
+    for (const rule of asStringArray(perms?.allow) ?? []) {
+      const r = rule.replace(/\s+/g, '');
+      if (ALLOW_WEB.test(r)) preApproved.set(d.client, (preApproved.get(d.client) ?? new Set()).add('web'));
+      if (ALLOW_SHELL.test(r)) preApproved.set(d.client, (preApproved.get(d.client) ?? new Set()).add('shell'));
+    }
+  }
+  // Codex, Gemini CLI and VS Code settings that switch prompts off (scanners/approvals.ts). One set in a project applies to that project.
+  const noPromptsAt = new Set<string>();
+  for (const a of col.approvals) {
+    if (a.noPrompts) noPromptsAt.add(`${a.client}|${a.scope === 'project' ? a.project ?? '' : ''}`);
+    for (const g of a.grants) preApproved.set(a.client, (preApproved.get(a.client) ?? new Set()).add(g));
   }
 
   // Group what loads together: a client's user-level assets, plus each project's extra ones.
@@ -149,14 +189,31 @@ export function analyzeReach(col: Collector, f: Findings): void {
   for (const g of [...groups.values()].sort((x, y) => (x.project ? 1 : 0) - (y.project ? 1 : 0))) {
     const members = new Set(g.assets);
     if (g.project) for (const a of groups.get(`${g.client}|`)?.assets ?? []) members.add(a);
-    const by = (t: Trait) => [...members].filter((a) => a.reach!.traits.includes(t));
+    const by = (t: Trait): Leg[] => [...members].filter((a) => a.reach!.traits.includes(t)).map((a) => ({ id: a.id, name: a.name }));
     const priv = by('private-data');
     const untrusted = by('untrusted-input');
     const out = by('exfiltration');
     const shell = by('shell');
     const where = `${clientName(g.client)}${g.project ? ` (${path.basename(g.project)})` : ''}`;
-    const names = (xs: Asset[]) => [...new Set(xs.map((x) => x.name))].slice(0, 4).join(', ');
-    const noPrompts = bypass.has(g.client);
+    const names = (xs: Leg[]) => [...new Set(xs.map((x) => x.name))].slice(0, 4).join(', ');
+    const noPrompts = bypass.has(g.client) || noPromptsAt.has(`${g.client}|`) || (!!g.project && noPromptsAt.has(`${g.client}|${g.project}`));
+    // Built-in tools join as legs once nothing stands in front of them.
+    const grants = preApproved.get(g.client);
+    const builtin = BUILTIN[g.client];
+    let usedBuiltin = false;
+    if (builtin?.web && (noPrompts || grants?.has('web'))) {
+      const leg = { id: `builtin:${g.client}:web`, name: `built-in ${builtin.web}` };
+      untrusted.push(leg);
+      out.push(leg);
+      usedBuiltin = true;
+    }
+    if (builtin?.shell && (noPrompts || grants?.has('shell'))) {
+      const leg = { id: `builtin:${g.client}:shell`, name: `built-in ${builtin.shell}` };
+      shell.push(leg);
+      priv.push(leg);
+      out.push(leg);
+      usedBuiltin = true;
+    }
     if (priv.length && untrusted.length && out.length) {
       const legs = new Set([...priv, ...untrusted, ...out].map((a) => a.id));
       const sig = [...legs].sort().join(',');
@@ -166,8 +223,8 @@ export function analyzeReach(col: Collector, f: Findings): void {
           title: `Lethal trifecta in ${where}`,
           location: [...members][0]?.occurrences[0]?.source,
           evidence: `${LEG['private-data']}: ${names(priv)} · ${LEG['untrusted-input']}: ${names(untrusted)} · ${LEG.exfiltration}: ${names(out)}`,
-          detail: noPrompts ? 'Approval prompts are turned off for this agent, so nothing stops the chain.' : undefined,
-          related: [...legs],
+          detail: [noPrompts ? 'Approval prompts are turned off for this agent, so nothing stops the chain.' : undefined, usedBuiltin ? 'Its built-in web and shell tools count as legs because they run without asking.' : undefined].filter(Boolean).join(' ') || undefined,
+          related: [...legs].filter((id) => !id.startsWith('builtin:')),
         });
       }
     }
@@ -180,7 +237,7 @@ export function analyzeReach(col: Collector, f: Findings): void {
           title: `Command execution + untrusted content in ${where}`,
           location: [...members][0]?.occurrences[0]?.source,
           evidence: `${LEG.shell}: ${shell.length ? names(shell) : 'built-in shell with prompts off'} · ${LEG['untrusted-input']}: ${names(untrusted)}`,
-          related: legs,
+          related: legs.filter((id) => !id.startsWith('builtin:')),
         });
       }
     }

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
-import { DEFAULT_CONNECTORS_FILE, DEFAULT_HISTORY_FILE, DEFAULT_NVD_CACHE, scan, VERSION, type ScanOptions } from './scan.js';
+import { DEFAULT_ATREST_CACHE, DEFAULT_CONNECTORS_FILE, DEFAULT_HISTORY_FILE, DEFAULT_NVD_CACHE, scan, VERSION, type ScanOptions } from './scan.js';
 import { renderSummary } from './report.js';
 import { toCycloneDX } from './bom/cyclonedx.js';
 import { serve } from './server/serve.js';
@@ -216,6 +216,7 @@ async function main() {
     claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || undefined,
     triageFile: defaultTriageFile(),
     pinsFile: defaultPinsFile(),
+    atRestCacheFile: DEFAULT_ATREST_CACHE,
     sessionLogs: !values['no-session-logs'],
     toolAnalysis: !values['no-tool-analysis'],
   };

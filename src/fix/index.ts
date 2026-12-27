@@ -6,6 +6,8 @@ import { normalizeMcpEntry } from '../mcp.js';
 import { pinnedArgs, upgradeTarget } from '../vulns/fix.js';
 import { compareVersions } from '../vulns/semver.js';
 import { classifySecret } from '../util/secrets.js';
+import { atRestKind, holdsSecret } from '../analysis/atrest.js';
+import { approvalSettings } from '../scanners/approvals.js';
 import { dataDir, readJsonFile, writeAtomic, writeJsonFile } from '../util/store.js';
 import { deepEqual, editText, getAt, hasAt, lineDiff, makeSplice, readJsonDoc, restoreSplice, sha256, type JsonPath, type Splice } from './jsonedit.js';
 import { ensureLauncher, LAUNCHER_NAME, launcherPath, serviceName, type SecretStore } from './keychain.js';
@@ -96,6 +98,8 @@ const isJson = (f: string) => /\.(json|jsonc)$/i.test(f);
 
 const CONTENT_KINDS = new Set(['skill', 'agent', 'command', 'instructions']);
 const PIN_RULES = new Set(['VULN-KNOWN', 'MCP-UNPINNED']);
+/** Other agents' approval settings; only JSON/JSONC files carry a fix (TOML has no safe editor here). */
+const APPROVAL_RULES = new Set(['PERM-AGENT-BYPASS', 'PERM-AUTO-TASKS']);
 const SETTINGS_RULES = new Set(['PERM-BYPASS', 'PERM-AUTO-PROJECT-MCP', 'PERM-BROAD-ALLOW', 'SETTINGS-API-REDIRECT', 'TELEMETRY-PROMPTS']);
 
 const editable = (a: Asset) => a.occurrences.filter((o) => o.jsonPath && !o.via && isJson(o.source));
@@ -116,6 +120,12 @@ export function fixKindsFor(inv: Inventory, f: Finding | undefined, a: Asset | u
   const out: FixKind[] = [];
   const bundled = a?.occurrences.some((o) => o.via && o.client === 'claude-code');
   if (f && SETTINGS_RULES.has(f.ruleId) && f.location && isJson(f.location)) out.push('settings');
+  if (f && APPROVAL_RULES.has(f.ruleId) && f.location && isJson(f.location)) out.push('settings');
+  if (f?.ruleId === 'LOG-SECRET-AT-REST' && f.location) {
+    const kind = atRestKind(f.location);
+    if (kind === 'approval-rules' && isJson(f.location)) out.push('settings');
+    else if (kind === 'transcript' && /\.jsonl?$/i.test(f.location)) out.push('quarantine');
+  }
   if (f?.ruleId === 'SETTINGS-SECRET' && envKey(f) === 'ANTHROPIC_API_KEY' && f.location && isJson(f.location) && inv.host.platform !== 'win32') out.push('move-to-keychain');
   if (!a) return out;
   if (a.kind === 'mcp-server') {
@@ -276,6 +286,27 @@ async function planSettings(ctx: FixContext, d: Draft, f: Finding) {
     d.summary = 'Usage metrics keep flowing to the collector, but the text of your prompts and tool parameters no longer does.';
     for (const k of keys) remove(['env', k]);
     describe(d, file, `Remove ${keys.join(' and ')}.`);
+  } else if (APPROVAL_RULES.has(f.ruleId)) {
+    const hits = [...approvalSettings(doc.data as Record<string, unknown>, { scope: 'user', file })].filter((x) => x.ruleId === f.ruleId && x.evidence === f.evidence && x.jsonPath && hasAt(doc.data, x.jsonPath));
+    if (!hits.length) throw new Error('The setting is no longer in this file.');
+    d.title = f.ruleId === 'PERM-AUTO-TASKS' ? 'Ask before running folder-open tasks again' : `Turn approval prompts back on: remove ${hits[0].evidence.split(/ = |: /)[0]}`;
+    d.summary = 'The setting is removed, which returns the tool to its default (it asks first). Undo puts it back exactly as it was.';
+    for (const h of hits) {
+      const array = typeof h.jsonPath![h.jsonPath!.length - 1] === 'number';
+      d.ops.push({ type: 'json', file, path: h.jsonPath!, before: { present: true, value: getAt(doc.data, h.jsonPath!) }, after: { present: false }, array });
+      describe(d, file, `Remove ${h.evidence}.`);
+    }
+  } else if (f.ruleId === 'LOG-SECRET-AT-REST') {
+    const allow = getAt(doc.data, ['permissions', 'allow']);
+    const idx = Array.isArray(allow) ? allow.map((r, i) => (typeof r === 'string' && holdsSecret(r) ? i : -1)).filter((i) => i >= 0) : [];
+    if (!idx.length) throw new Error('No approval rule in this file holds a secret any more.');
+    d.title = `Remove ${idx.length} approval rule${idx.length === 1 ? '' : 's'} that contain a secret`;
+    d.summary = 'Those commands will ask for approval again. Undo puts the rules back.';
+    for (const i of idx) {
+      d.ops.push({ type: 'json', file, path: ['permissions', 'allow', i], before: { present: true, value: (allow as string[])[i] }, after: { present: false }, array: true });
+      describe(d, file, `Remove allow rule #${i + 1} (it contains a secret; not shown).`);
+    }
+    d.warnings.push('Rotate the credential first or afterwards: it was readable in this file. The snapshot Undo needs keeps the removed rules, secret included, in ~/.ai-bom/snapshots (owner-only).');
   } else {
     const rule = f.evidence ?? '';
     const allow = getAt(doc.data, ['permissions', 'allow']);
@@ -315,6 +346,20 @@ async function planQuarantine(ctx: FixContext, d: Draft, a: Asset) {
   if (o?.project && from.startsWith(o.project + path.sep) && o.project !== ctx.home) d.warnings.push(`This is part of the ${path.basename(o.project)} project; git will show it as deleted.`);
 }
 
+/** Move an agent transcript that holds secrets into quarantine. The location came from a scan, so check it again. */
+async function planQuarantineFile(ctx: FixContext, d: Draft, f: Finding) {
+  const from = expand(ctx.home, f.location!);
+  const inside = [ctx.home, ctx.claudeDir].some((root) => root && path.relative(root, from) && !path.relative(root, from).startsWith('..') && !path.isAbsolute(path.relative(root, from)));
+  if (!inside || atRestKind(from) !== 'transcript') throw new Error('That file is not one AI-BOM moves.');
+  const st = await fs.lstat(from);
+  if (!st.isFile()) throw new Error('That is not a plain file (a link, for example), so it is left alone.');
+  d.title = `Quarantine ${path.basename(from)}`;
+  d.summary = 'The transcript is moved to ~/.ai-bom/quarantine, so the agent no longer keeps it where it lives. Undo moves it back.';
+  d.ops.push({ type: 'move', from });
+  describe(d, from, `Move ${path.basename(from)} into quarantine.`);
+  d.warnings.push('Close the agent first: one that is running may recreate the file or lose the session. A session whose transcript is moved cannot be resumed.', 'The file still holds its secrets inside ~/.ai-bom/quarantine (owner-only) until you delete it there, so rotate them as well.');
+}
+
 async function planDisablePlugin(ctx: FixContext, d: Draft, a: Asset) {
   const pluginId = a.kind === 'plugin' ? a.id : a.occurrences.find((o) => o.via)?.via;
   const plugin = ctx.inventory.assets.find((x) => x.id === pluginId);
@@ -352,7 +397,7 @@ export async function planFix(ctx: FixContext, target: FixTarget, kind?: FixKind
   else if (k === 'move-to-keychain') await (a?.kind === 'mcp-server' ? planKeychainMcp(ctx, d, a, f!) : planKeychainClaude(ctx, d, f!));
   else if (k === 'settings') await planSettings(ctx, d, f!);
   else if (k === 'remove-hook') await planRemoveHook(ctx, d, a!);
-  else if (k === 'quarantine') await planQuarantine(ctx, d, a!);
+  else if (k === 'quarantine') await (f?.ruleId === 'LOG-SECRET-AT-REST' ? planQuarantineFile(ctx, d, f) : planQuarantine(ctx, d, a!));
   else if (k === 'disable-plugin') await planDisablePlugin(ctx, d, a!);
   if (!d.ops.length && !d.manual.length) throw new Error('Nothing to change: it looks already fixed. Rescan to refresh.');
 

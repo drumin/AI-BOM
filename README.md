@@ -114,6 +114,8 @@ Coding agents keep session logs on disk. AI-BOM reads them **locally** from Clau
 
 Findings keep only a short, redacted excerpt. Turn it off with `--no-session-logs`.
 
+The same logs, your shell history and saved approval rules are also checked for credentials that sit there in plain text (`LOG-SECRET-AT-REST`): you get the file, how many different secrets it holds and what kind ("GitHub token"), never the value.
+
 **Live guard.** `ai-bom guard --install` adds a Claude Code hook that checks every MCP call *as it happens*. If the arguments carry a credential or target a collection endpoint, Claude Code asks you first. If a result contains injected instructions, the model is told to treat it as data and you see a warning. It is pattern-based, fast and offline, and it logs to `~/.ai-bom/guard.log`. Remove it with `ai-bom guard --uninstall`.
 
 ## Dangerous combinations and blast radius
@@ -125,7 +127,7 @@ AI-BOM then looks at what each agent loads *together* (a tool's user-level confi
 - **The lethal trifecta** (`COMBO-LETHAL-TRIFECTA`): something that reads your private data, something that feeds it content written by others (web pages, issues, email), and something that can send data out. One prompt injection is then enough to leak data. The finding names each leg, and a single server can be all three (the GitHub MCP server, for example).
 - **Command execution + untrusted content** (`COMBO-SHELL-UNTRUSTED`).
 
-Both are raised to high when that agent runs with approval prompts turned off.
+Both are raised to high when that agent runs with approval prompts turned off: Claude Code with `bypassPermissions`, Codex with `approval_policy = "never"`, Gemini CLI in YOLO mode, VS Code with global auto-approve (see `PERM-AGENT-BYPASS` below). With prompts off, or when an allow rule pre-approves them, the agent's own tools count as legs too: web fetch/search (reads content others wrote, and can send a request out) and the shell (reads any file, sends it anywhere), for the clients that have them. So a filesystem server plus Gemini in YOLO mode is already a trifecta.
 
 ## Trust signals
 
@@ -410,6 +412,8 @@ Each rule maps to the [OWASP Top 10 for LLM Applications (2025)](https://genai.o
 | `MCP-INSECURE-TRANSPORT`, `MCP-BROAD-FS`, `MCP-CONTAINER-PRIVILEGED`, `MCP-SHELL-COMMAND` | Plain-http remotes, whole-disk access, privileged containers, `sh -c` launchers |
 | `MCP-TOOL-POISONING`, `TOOL-BEHAVIOR-MISMATCH`, `TOOL-UNDECLARED`, `MCP-TOOL-SHADOWING` | Hidden instructions in tool descriptions and in the whole parameter schema (names, descriptions, defaults, allowed values; read from zod `.describe()`, JSON Schema, FastMCP/pydantic `Field(...)` and the schema a sandboxed live run reports), including orders to read `~/.ssh`, cloud credentials or a keychain and pass the contents along; tools whose code does more than they say; tools missing from the manifest; a server reusing a trusted server's tool names ("tool shadowing") |
 | `PERM-BYPASS`, `PERM-BROAD-ALLOW`, `PERM-AUTO-PROJECT-MCP`, `SETTINGS-API-REDIRECT` | Prompts disabled, `Bash(*)`, auto-trusting every repo's servers, API traffic redirected to another host |
+| `PERM-AGENT-BYPASS`, `PERM-AUTO-TASKS` | Approval prompts or the sandbox switched off in other agents: Codex `approval_policy = "never"` and `sandbox_mode = "danger-full-access"` (or `default_permissions = ":danger-full-access"`), Gemini CLI YOLO / `auto_edit` / auto-accept and an unrestricted shell on `tools.allowed`, VS Code `chat.tools.global.autoApprove`, `chat.permissions.default`, `chat.defaultConfiguration` set to allow all, and `task.allowAutomaticTasks = "on"`. High when prompts are off, medium when only the sandbox is. Each finding says how to turn it back on; JSON and JSONC settings (Gemini, VS Code) get a fix button with undo, Codex's TOML does not (change it by hand). Codex `trust_level`, Cursor/Windsurf auto-run (kept in app state) and command-line flags such as `--yolo` are not covered. Option names are from vendor docs; names the current docs no longer list (Gemini `tools.autoAccept`, `yolo` in a settings file, VS Code's old `chat.tools.autoApprove`) are still read and the finding says so |
+| `LOG-SECRET-AT-REST` | Credentials sitting in plain text in agent session logs (Claude Code, Codex, Gemini CLI, Claude Desktop, Copilot CLI, Cline/Roo/Kilo), prompt history, shell history (`~/.zsh_history`, `~/.bash_history`, fish, PowerShell) and saved "don't ask again" approval rules in Claude Code settings. Reports counts and file paths only, never a value. Files are streamed in windows (newest 64 MB per file, 512 MB and 20 s per scan, results remembered per unchanged file) and symlinks are never followed. Transcripts can be moved to quarantine and approval rules removed, both with undo; shell history is never edited for you. Turned off with `--no-session-logs` |
 | `HOOK-DATA-EGRESS`, `HOOK-NETWORK`, `HOOK-EXEC`, `AUTORUN-TASK` | Hooks that send your data out; hooks in general; tasks that run when a folder opens (`.vscode/tasks.json` is read as JSONC, so comments don't hide them) |
 | `HOOK-INLINE-CODE` | A hook, status line or helper set by the project you opened that runs code written on the command line (`python -c`, `node -e`, `bash -c`, `eval`, `base64 -d`). Medium, or high when the code starts programs, decodes a payload or touches credential files. Plain formatter and lint hooks stay low |
 | `PLUGIN-PROJECT-MARKETPLACE` | A project's `.claude/settings.json` that adds a plugin marketplace (`extraKnownMarketplaces`) or switches plugins on (`enabledPlugins`) |
@@ -418,7 +422,7 @@ Each rule maps to the [OWASP Top 10 for LLM Applications (2025)](https://genai.o
 | `SKILL-UNRESTRICTED-TOOLS`, `SKILL-EXFIL-PATTERN`, `SKILL-SUSPICIOUS-ENDPOINT` | Unrestricted `Bash`, credential-reading scripts that talk to the network, webhook.site/ngrok/raw IPs |
 | `TOOLCALL-SECRET-SENT`, `TOOLCALL-SUSPICIOUS-DEST`, `TOOLCALL-INJECTION`, `USAGE-UNUSED` | From your session logs (see above) |
 | `MODEL-SERVER-EXPOSED`, `MCP-UNLISTED-RUNNING` | From the running processes and open ports: a model server (Ollama, llama.cpp, LM Studio…) reachable from other computers; a program that looks like an MCP server but is in no config. Read with `ps` and `lsof`, only when scanning this computer's own home folder |
-| `COMBO-LETHAL-TRIFECTA`, `COMBO-SHELL-UNTRUSTED` | Dangerous combinations |
+| `COMBO-LETHAL-TRIFECTA`, `COMBO-SHELL-UNTRUSTED` | Dangerous combinations. Rated high when the agent runs without approval prompts (Claude Code `bypassPermissions`, or any of the settings above); in that case, or when an allow rule pre-approves them, the agent's built-in web and shell tools count as legs too |
 | `TRUST-TOOLS-CHANGED`, `TRUST-CONTENT-CHANGED` | A server's tools, or a skill, agent, command, hook (and its scripts) or instruction file, is different from the version you approved ("rug pull"). Stays until you run `ai-bom pin` |
 | other `TRUST-*` | Typosquats, install scripts, very new/deprecated packages, no source repository |
 | `VULN-KNOWN`, `VULN-POSSIBLE`, `VULN-MALICIOUS` | Known CVEs / malware in the package an MCP server runs |

@@ -6,6 +6,7 @@ import { Findings, rollupRisk, runChecks, toolPoisoning } from './checks/index.j
 import { analyzeTools } from './analysis/tools.js';
 import { addAutoCommands, explainHooks, scanTelemetry } from './analysis/hooks.js';
 import { analyzeReach } from './analysis/reach.js';
+import { addAtRestFindings, atRestSummary, scanSecretsAtRest } from './analysis/atrest.js';
 import { checkShadowing } from './analysis/shadowing.js';
 import { analyzeEndpoint, liveEndpoint, type EndpointReader } from './analysis/endpoint.js';
 import { contextCost } from './analysis/context.js';
@@ -22,7 +23,7 @@ import { PROJECT_MARKERS, scanners } from './scanners/index.js';
 import { applyUsage } from './scanners/claude-code.js';
 import { addSkillFolder } from './scanners/common.js';
 import type { Asset, Inventory } from './types.js';
-import { discoverProjects, isDir, isObject, mtime, readStructured } from './util/fs.js';
+import { asStringArray, discoverProjects, isDir, isObject, mtime, readStructured } from './util/fs.js';
 import { DEFAULT_CONNECTORS_FILE, loadConnectors } from './connectors.js';
 import { checkable, checkBundled, checkOsv, mergeHits, resolveLatestVersions, type Fetch, type VulnHit } from './vulns/index.js';
 import { checkNvd } from './vulns/nvd.js';
@@ -109,10 +110,15 @@ export interface ScanOptions {
    * anything that changed after you approved it ("rug pulls"); undefined disables it. See `ai-bom pin`.
    */
   pinsFile?: string;
+  /** Count secrets saved in agent transcripts, shell history and approval rules (default true; off with `sessionLogs: false`). */
+  secretsAtRest?: boolean;
+  /** Counts per unchanged log file, so a rescan only reads what changed; undefined disables it. */
+  atRestCacheFile?: string;
 }
 
 export { DEFAULT_CONNECTORS_FILE };
 export const DEFAULT_NVD_CACHE = path.join(dataDir(), 'cache', 'nvd.json');
+export const DEFAULT_ATREST_CACHE = path.join(dataDir(), 'cache', 'atrest.json');
 
 export const DEFAULT_HISTORY_FILE = path.join(dataDir(), 'last-scan.json');
 
@@ -293,6 +299,14 @@ export async function scan(opts: ScanOptions = {}): Promise<Inventory> {
   } else gaps.push({ what: 'Running programs and open ports', why: 'Skipped for this scan: it was not a scan of this computer’s own home folder.' });
   let sessions: Inventory['sessions'];
   if (opts.sessionLogs !== false && !opts.projectOnly) sessions = applySessions(col, await readSessions(ctx.claudeDir, { home: ctx.home }), f);
+  let secretsAtRest: Inventory['secretsAtRest'];
+  if (opts.secretsAtRest !== false && opts.sessionLogs !== false && !opts.projectOnly) {
+    const rules = col.settings.filter((d) => d.client === 'claude-code' && isObject(d.data.permissions)).map((d) => ({ file: d.file, scope: d.scope, allow: asStringArray((d.data.permissions as Record<string, unknown>).allow) ?? [] }));
+    const r = await scanSecretsAtRest({ home: ctx.home, claudeDir: ctx.claudeDir, platform: ctx.platform, appSupport: ctx.appSupport, settings: rules }, { cacheFile: opts.atRestCacheFile });
+    addAtRestFindings(f, r);
+    secretsAtRest = atRestSummary(r);
+    if (r.skipped) gaps.push({ what: `${r.skipped} transcript or history file${r.skipped === 1 ? '' : 's'} not checked for secrets`, why: 'The size or time limit for this scan was reached. Unchanged files are remembered, so the next scan continues where this one stopped.' });
+  }
   analyzeReach(col, f);
   const context = await contextCost(col, new Set(f.list.filter((x) => x.ruleId === 'USAGE-UNUSED' && x.assetId).map((x) => x.assetId!)));
   const findings = await runChecks(col, vulnHits, f);
@@ -318,6 +332,7 @@ export async function scan(opts: ScanOptions = {}): Promise<Inventory> {
     trace: opts.trace ? col.trace : undefined,
     coverage: { gaps: coverageGaps(gaps, opts, col.errors.length) },
     approvals,
+    secretsAtRest,
   };
 
   // Triage, then risk: muted findings don't count toward an asset's risk.

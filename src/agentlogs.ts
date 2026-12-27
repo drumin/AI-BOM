@@ -55,11 +55,13 @@ export interface LogOptions {
   maxFiles?: number;
   /** Only these agents. */
   agents?: AgentId[];
+  /** Skip files larger than this (default 256 MiB, which readers that parse a whole file can handle). */
+  maxFileBytes?: number;
 }
 
 const MAX_FILE = 256 * 1024 * 1024;
 
-async function listFiles(root: string, match: (name: string, full: string) => boolean, depth: number, days: number, max: number): Promise<string[]> {
+async function listFiles(root: string, match: (name: string, full: string) => boolean, depth: number, days: number, max: number, maxBytes = MAX_FILE): Promise<string[]> {
   const cutoff = Date.now() - days * 86_400_000;
   const out: { file: string; mtime: number }[] = [];
   const visit = async (dir: string, d: number) => {
@@ -75,7 +77,7 @@ async function listFiles(root: string, match: (name: string, full: string) => bo
       else if (e.isFile() && match(e.name, p)) {
         try {
           const st = await fs.stat(p);
-          if (st.mtimeMs >= cutoff && st.size <= MAX_FILE) out.push({ file: p, mtime: st.mtimeMs });
+          if (st.mtimeMs >= cutoff && st.size <= maxBytes) out.push({ file: p, mtime: st.mtimeMs });
         } catch {
           /* vanished */
         }
@@ -622,32 +624,33 @@ export interface LogSource {
 export async function logSources(dirs: { claudeDir: string; home: string }, opts: LogOptions = {}): Promise<LogSource[]> {
   const days = opts.days ?? 90;
   const max = opts.maxFiles ?? 3000;
+  const big = opts.maxFileBytes ?? MAX_FILE;
   const want = (a: AgentId) => !opts.agents || opts.agents.includes(a);
   const out: LogSource[] = [];
-  if (want('claude-code')) out.push({ agent: 'claude-code', files: await listFiles(path.join(dirs.claudeDir, 'projects'), (n) => n.endsWith('.jsonl'), 3, days, max) });
-  if (want('codex')) out.push({ agent: 'codex', files: await listFiles(path.join(dirs.home, '.codex', 'sessions'), (n) => n.endsWith('.jsonl'), 4, days, max) });
+  if (want('claude-code')) out.push({ agent: 'claude-code', files: await listFiles(path.join(dirs.claudeDir, 'projects'), (n) => n.endsWith('.jsonl'), 3, days, max, big) });
+  if (want('codex')) out.push({ agent: 'codex', files: await listFiles(path.join(dirs.home, '.codex', 'sessions'), (n) => n.endsWith('.jsonl'), 4, days, max, big) });
   if (want('claude-desktop')) {
     const roots = [path.join(dirs.home, 'Library', 'Application Support', 'Claude', 'local-agent-mode-sessions'), path.join(dirs.home, 'AppData', 'Roaming', 'Claude', 'local-agent-mode-sessions')];
     // <user>/<org>/local_<id>/audit.jsonl, and one level deeper for delegated agents (<user>/<org>/agent/local_ditto_<id>/audit.jsonl).
-    out.push({ agent: 'claude-desktop', files: (await Promise.all(roots.map((r) => listFiles(r, (n) => n === 'audit.jsonl', 4, days, max)))).flat() });
+    out.push({ agent: 'claude-desktop', files: (await Promise.all(roots.map((r) => listFiles(r, (n) => n === 'audit.jsonl', 4, days, max, big)))).flat() });
   }
   if (want('copilot-cli')) {
     const root = path.join(process.env.COPILOT_HOME && path.resolve(dirs.home) === path.resolve(os.homedir()) ? process.env.COPILOT_HOME : path.join(dirs.home, '.copilot'), 'session-state');
-    out.push({ agent: 'copilot-cli', files: await listFiles(root, (n) => n === 'events.jsonl', 2, days, max) });
+    out.push({ agent: 'copilot-cli', files: await listFiles(root, (n) => n === 'events.jsonl', 2, days, max, big) });
   }
   if (want('cline')) {
     const editors = ['Code', 'Code - Insiders', 'VSCodium', 'Cursor', 'Windsurf'];
     const exts = ['saoudrizwan.claude-dev', 'rooveterinaryinc.roo-cline', 'kilocode.kilo-code'];
     const bases = [path.join(dirs.home, 'Library', 'Application Support'), path.join(dirs.home, '.config'), path.join(dirs.home, 'AppData', 'Roaming')];
     const roots = bases.flatMap((b) => editors.flatMap((e) => exts.map((x) => path.join(b, e, 'User', 'globalStorage', x, 'tasks'))));
-    out.push({ agent: 'cline', files: (await Promise.all(roots.map((r) => listFiles(r, (n) => n === 'api_conversation_history.json', 2, days, max)))).flat() });
+    out.push({ agent: 'cline', files: (await Promise.all(roots.map((r) => listFiles(r, (n) => n === 'api_conversation_history.json', 2, days, max, big)))).flat() });
   }
   if (want('gemini-cli')) {
     const homes = [process.env.GEMINI_CLI_HOME && path.resolve(dirs.home) === path.resolve(os.homedir()) ? process.env.GEMINI_CLI_HOME : dirs.home];
     const roots = homes.flatMap((h) => [path.join(h, '.gemini', 'tmp'), ...(process.platform === 'darwin' || dirs.home !== os.homedir() ? [path.join(h, '.cache', '.gemini', 'tmp')] : [])]);
     // Chat journals (`chats/**/*.jsonl`) and older `session-*.json` snapshots; a snapshot is dropped once its journal exists.
     const accept = (n: string, full: string) => (/[\\/]chats[\\/]/.test(full) && /\.jsonl?$/.test(n)) || n === 'checkpoint.json';
-    const found = (await Promise.all(roots.map((r) => listFiles(r, accept, 3, days, max)))).flat();
+    const found = (await Promise.all(roots.map((r) => listFiles(r, accept, 3, days, max, big)))).flat();
     const journals = new Set(found.filter((f) => f.endsWith('.jsonl')).map((f) => f.slice(0, -1)));
     out.push({ agent: 'gemini-cli', files: found.filter((f) => !journals.has(f)) });
   }

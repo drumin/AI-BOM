@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { applyEdits, createScanner, modify, parse, SyntaxKind, type ParseError, type FormattingOptions } from 'jsonc-parser';
-import { classifySecret, maskValue, redactText } from '../util/secrets.js';
+import { classifySecret, maskValue, redactCommands, redactText } from '../util/secrets.js';
 
 export type JsonPath = (string | number)[];
 
@@ -119,7 +119,7 @@ export function redactLine(line: string): string {
   const pairs = line.replace(/"([^"\\]{1,100})"(\s*:\s*)"((?:[^"\\]|\\.)*)"/g, (m, k: string, sep: string, v: string) =>
     classifySecret(k, v) ? `"${k}"${sep}"${maskValue(v)}"` : m,
   );
-  return redactText(pairs);
+  return redactCommands(redactText(pairs));
 }
 
 /**

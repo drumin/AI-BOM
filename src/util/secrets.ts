@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 /**
  * Secret detection and redaction. Everything that leaves the scanner
  * (JSON, CycloneDX, the dashboard API) passes through `redact*` first.
@@ -45,6 +47,96 @@ const PLACEHOLDER = /^(|x+|\*+|<[^>]*>|your[-_ ].*|changeme|todo|placeholder|non
 export function findTokenPattern(value: string): string | undefined {
   for (const p of TOKEN_PATTERNS) if (p.re.test(value)) return p.name;
   return undefined;
+}
+
+export interface TokenMatch {
+  /** Which format matched ("GitHub token"); never the value. */
+  kind: string;
+  index: number;
+  length: number;
+  /** Short hash of the value, to tell "the same key seen 40 times" from "40 different keys". Not reversible in practice. */
+  fingerprint: string;
+}
+
+/**
+ * Every well-known credential in `text`, as positions and a fingerprint, so a caller can count them without ever
+ * holding the value in a place that gets printed. Documentation placeholders (AWS's `...EXAMPLE` keys, tokens
+ * made of a few repeated characters) are skipped.
+ */
+export function tokenMatches(text: string): TokenMatch[] {
+  const out: TokenMatch[] = [];
+  for (const p of TOKEN_PATTERNS) {
+    for (const m of text.matchAll(new RegExp(p.re.source, 'g'))) {
+      const v = m[0];
+      if (p.name !== 'Private key' && (new Set(v).size < 10 || /EXAMPLE$/.test(v))) continue;
+      // A private key's header is the same for every key: fingerprint the start of its body too.
+      const whole = p.name === 'Private key' ? text.slice(m.index!, m.index! + v.length + 60) : v;
+      out.push({ kind: p.name, index: m.index!, length: v.length, fingerprint: createHash('sha256').update(whole).digest('hex').slice(0, 16) });
+    }
+  }
+  return withoutOverlaps(out);
+}
+
+/** Matches in position order; one that starts inside an earlier (more specific) one is the same credential, seen by a broader pattern. */
+function withoutOverlaps(list: TokenMatch[]): TokenMatch[] {
+  const out: TokenMatch[] = [];
+  let end = -1;
+  // Stable sort: at the same position the earlier pattern in TOKEN_PATTERNS (the more specific one) wins.
+  for (const m of [...list].sort((a, b) => a.index - b.index)) {
+    if (m.index < end) continue;
+    out.push(m);
+    end = m.index + m.length;
+  }
+  return out;
+}
+
+/** Known token formats first, then command-line shapes, where the second kind is not just the first seen from outside. */
+export function allSecretMatches(text: string): TokenMatch[] {
+  const tokens = tokenMatches(text);
+  const inside = (m: TokenMatch) => tokens.some((t) => m.index < t.index + t.length && t.index < m.index + m.length);
+  return withoutOverlaps([...tokens, ...commandMatches(text).filter((m) => !inside(m))]);
+}
+
+const fp = (v: string) => createHash('sha256').update(v).digest('hex').slice(0, 16);
+const unquote = (v: string) => (/^(["']).*\1$/.test(v) ? v.slice(1, -1) : v);
+/** Values that name another place the secret comes from, or that are plainly placeholders. */
+const indirect = (v: string) => /^[$<{*~./-]/.test(v) || /\$\(|\$\{|`/.test(v) || isReference(v) || /^(x+|\*+|password|passwd|secret|token|changeme|redacted)$/i.test(v);
+
+const ASSIGN = /(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]{2,60})=("[^"\n]{8,200}"|'[^'\n]{8,200}'|[^\s"'`;&|<>()\\]{8,200})/g;
+const BEARER = /\b(?:Bearer|Basic)\s+(["']?)([A-Za-z0-9._~+/=-]{20,})\1/g;
+const SECRET_FLAG = /(?<![A-Za-z0-9])--?[a-z][a-z0-9-]*?(?:token|secret|password|passwd|pwd|api-?key|access-?key)(?:=|\s+)("[^"\n]{8,200}"|'[^'\n]{8,200}'|[^\s"'`;&|<>()]{8,200})/gi;
+const URL_PASSWORD = /\b[a-z][a-z0-9+.-]{1,12}:\/\/[^\s:@/'"]+:([^\s@/'"]{6,})@/gi;
+
+/** Credentials typed on a command line: `KEY=value`, `Authorization: Bearer …`, `--password …`, `https://user:pw@host`. */
+export function commandMatches(text: string): TokenMatch[] {
+  const out: TokenMatch[] = [];
+  const add = (kind: string, m: RegExpMatchArray, value: string) => out.push({ kind, index: m.index!, length: m[0].length, fingerprint: fp(value) });
+  for (const m of text.matchAll(ASSIGN)) {
+    const v = unquote(m[2]);
+    // Known token formats are tokenMatches' job (it also skips documentation placeholders); this is the name-based guess.
+    if (!indirect(v) && classifySecret(m[1], v)?.startsWith('literal value')) add('Secret in a variable assignment', m, v);
+  }
+  for (const m of text.matchAll(BEARER)) if (!indirect(m[2])) add('Credential in an authorization header', m, m[2]);
+  for (const m of text.matchAll(SECRET_FLAG)) {
+    const v = unquote(m[1]);
+    if (!indirect(v)) add('Secret passed as an option', m, v);
+  }
+  for (const m of text.matchAll(URL_PASSWORD)) if (!indirect(m[1])) add('Password in a URL', m, m[1]);
+  return out;
+}
+
+
+/** Mask every credential typed on a command line (see `commandMatches`) and every known token format. */
+export function redactCommands(text: string): string {
+  const spans = [...tokenMatches(text), ...commandMatches(text)].sort((x, y) => x.index - y.index);
+  let out = '';
+  let at = 0;
+  for (const m of spans) {
+    if (m.index < at) continue;
+    out += text.slice(at, m.index) + '<redacted>';
+    at = m.index + m.length;
+  }
+  return out + text.slice(at);
 }
 
 /**

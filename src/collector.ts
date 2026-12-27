@@ -20,6 +20,7 @@ import type {
 } from './types.js';
 import { shortHash } from './util/hash.js';
 import { mcpIdentity } from './mcp.js';
+import type { ApprovalSetting } from './scanners/approvals.js';
 
 export interface ScanContext {
   home: string;
@@ -108,6 +109,8 @@ export class Collector {
   readonly projects = new Map<string, Project>();
   readonly assets = new Map<string, Asset>();
   readonly settings: SettingsDoc[] = [];
+  /** Settings that turn off approval prompts or the sandbox in other agents (Codex, Gemini CLI, VS Code). */
+  readonly approvals: ApprovalSetting[] = [];
   readonly errors: ScanError[] = [];
   /** Config files that exist but could not be read or parsed, so nothing in them was checked. */
   readonly unread: ScanError[] = [];
@@ -133,11 +136,13 @@ export class Collector {
   }
 
   error(file: string, message: string): void {
+    if (this.errors.some((e) => e.file === file && e.message === message)) return;
     this.errors.push({ file, message });
   }
 
   /** A config file was found but not read. It is reported as not inspected, so a scan never calls it clean. */
   markUnread(file: string, message: string): void {
+    if (this.unread.some((u) => u.file === file && u.message === message)) return;
     this.unread.push({ file, message });
   }
 

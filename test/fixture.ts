@@ -369,3 +369,80 @@ export function plantConversation(home: string, project: string): { session: str
   writeFileSync(subagentFile, subLines.join('\n') + '\n');
   return { session: 'convo-1', file, subagentFile };
 }
+
+/** Fake credentials planted in places people forget (transcripts, shell history, approval rules). Never printed by AI-BOM. */
+export const AT_REST = {
+  github: 'ghp_' + 'Qa1Wb2Ec3Rd4Tf5Yg6Uh7Ji8Ok9Pl0Zx1Cv2',
+  anthropic: 'sk-ant-api03-' + 'Hq7Lm2Zx9Vb4Nc8Kd3Fj6Rt1Ws5Yp',
+  openai: 'sk-proj-' + 'Mn3Bv7Cx1Zl9Kj5Hg2Fd8Sa4Pq6Wo',
+  slack: 'xoxb-' + '987654321098-zyxwvutsrqponm',
+  aws: 'AKIA' + 'Q7W8E9R2T3Y4U5I6',
+  google: 'AIza' + 'SyD4f7Gh2Jk9Lm3Np6Qr1St5Uv8Wx0Yz2Ab',
+  bearer: 'Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MEFC',
+  urlPassword: 'Sup3rS3cretPw42',
+  assigned: 'hunter2-hunter2-9876',
+};
+
+/** Every planted value, for "this never appears in any output" checks. */
+export const AT_REST_VALUES = Object.values(AT_REST);
+
+/**
+ * Plant fake credentials in the places a scan reads for secrets at rest. Kept out of buildFixture so the counts
+ * other tests rely on don't change. Returns the files, with how many DIFFERENT secrets and how many occurrences each holds.
+ */
+export function plantSecretsAtRest(home: string, project: string) {
+  const J = (o: unknown) => JSON.stringify(o);
+  const files = {
+    // Claude Code transcript: the same Anthropic key twice (one secret, two occurrences), an OpenAI key, a Slack token.
+    claude: '.claude/projects/-Users-alex-code-webapp/at-rest.jsonl',
+    // Codex rollout and Gemini chat.
+    codex: '.codex/sessions/2026/10/01/rollout-2026-10-01T09-00-00-secrets.jsonl',
+    gemini: '.gemini/tmp/7c1d/chats/session-2026-10-01.json',
+    prompts: '.claude/history.jsonl',
+    zsh: '.zsh_history',
+    bash: '.bash_history',
+    fish: '.local/share/fish/fish_history',
+  };
+  write(home, files.claude, [
+    J({ type: 'user', timestamp: new Date().toISOString(), cwd: project, message: { role: 'user', content: `my key is ${AT_REST.anthropic}` } }),
+    J({ type: 'assistant', timestamp: new Date().toISOString(), cwd: project, message: { role: 'assistant', content: [{ type: 'text', text: `I saw ${AT_REST.anthropic} and ${AT_REST.openai}` }] } }),
+    J({ type: 'user', timestamp: new Date().toISOString(), cwd: project, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: `SLACK=${AT_REST.slack}` }] } }),
+  ].join('\n') + '\n');
+  write(home, files.codex, [
+    J({ timestamp: new Date().toISOString(), type: 'session_meta', payload: { id: 'codex-secret', cwd: project } }),
+    J({ timestamp: new Date().toISOString(), type: 'response_item', payload: { type: 'function_call_output', call_id: 'c1', output: `[default]\naws_access_key_id = ${AT_REST.aws}` } }),
+  ].join('\n') + '\n');
+  write(home, files.gemini, { sessionId: 'gemini-secret', messages: [{ type: 'user', timestamp: new Date().toISOString(), content: `GOOGLE_API_KEY=${AT_REST.google}` }] });
+  write(home, files.prompts, J({ display: `deploy with ${AT_REST.github}`, timestamp: Date.now(), project }) + '\n');
+  // Shell history: one GitHub token typed twice, a bearer header, an assignment, a URL password; and lines that are NOT secrets.
+  write(home, files.zsh, [
+    `: 1700000000:0;export GITHUB_TOKEN=${AT_REST.github}`,
+    ': 1700000001:0;ls -la',
+    `: 1700000002:0;curl -H "Authorization: Bearer ${AT_REST.bearer}" https://api.example.com/me`,
+    `: 1700000003:0;GITHUB_TOKEN=${AT_REST.github} gh api /user`,
+    ': 1700000004:0;export OPENAI_API_KEY=$(security find-generic-password -s openai -w)',
+    ': 1700000005:0;export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE',
+    ': 1700000006:0;curl -H "Authorization: Bearer $TOKEN" https://api.example.com',
+    ': 1700000007:0;docker login --password-stdin registry.example.com',
+  ].join('\n') + '\n');
+  write(home, files.bash, `export API_SECRET=${AT_REST.assigned}\nmysql -u root\n`);
+  write(home, files.fish, `- cmd: psql postgres://admin:${AT_REST.urlPassword}@db.internal.example.com/app\n  when: 1700000000\n- cmd: ls\n  when: 1700000001\n`);
+  // "Don't ask again" rules: a private one, and one in the project's shared settings.json.
+  write(project, '.claude/settings.local.json', {
+    permissions: { allow: ['Bash(npm test:*)', `Bash(curl -H "Authorization: Bearer ${AT_REST.bearer}" https://api.example.com/me:*)`, `Bash(GITHUB_TOKEN=${AT_REST.github} gh api:*)`] },
+  });
+  return {
+    files,
+    // different secrets, occurrences
+    expect: {
+      claude: { secrets: 3, occurrences: 4 },
+      codex: { secrets: 1, occurrences: 1 },
+      gemini: { secrets: 1, occurrences: 1 },
+      prompts: { secrets: 1, occurrences: 1 },
+      zsh: { secrets: 2, occurrences: 3 },
+      bash: { secrets: 1, occurrences: 1 },
+      fish: { secrets: 1, occurrences: 1 },
+      local: { secrets: 2, occurrences: 2, rules: 2 },
+    },
+  };
+}

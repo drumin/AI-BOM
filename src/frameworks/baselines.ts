@@ -153,7 +153,7 @@ const CHECKS = {
 
   oversight(e: Evidence): CheckResult {
     return byFindings(
-      active(e, rules('PERM-BYPASS', 'PERM-BROAD-ALLOW', 'PERM-AUTO-PROJECT-MCP', 'SKILL-UNRESTRICTED-TOOLS', 'COMBO-SHELL-UNTRUSTED')),
+      active(e, rules('PERM-BYPASS', 'PERM-AGENT-BYPASS', 'PERM-AUTO-TASKS', 'PERM-BROAD-ALLOW', 'PERM-AUTO-PROJECT-MCP', 'SKILL-UNRESTRICTED-TOOLS', 'COMBO-SHELL-UNTRUSTED')),
       ['Checked: approval prompts, broad allow rules, auto-approved project servers, unrestricted skills.'],
       'agents acting without your approval',
       'Keep approval prompts on and narrow allow rules, so you see what agents do before it happens.',
@@ -282,7 +282,7 @@ const CHECKS = {
   dataResources(e: Evidence): CheckResult {
     const reaching = e.inv.assets.filter((a) => a.reach?.credentials.length || a.reach?.files.length).length;
     return byFindings(
-      active(e, rules('MCP-SECRET', 'SETTINGS-SECRET', 'APIKEY-*', 'CONTENT-SECRET', 'CONTENT-SENSITIVE-PATHS', 'MCP-BROAD-FS')),
+      active(e, rules('MCP-SECRET', 'SETTINGS-SECRET', 'APIKEY-*', 'CONTENT-SECRET', 'LOG-SECRET-AT-REST', 'CONTENT-SENSITIVE-PATHS', 'MCP-BROAD-FS')),
       [`What each tool can reach (files, credentials, accounts) is documented; ${plural(reaching, 'asset')} reach files or credentials.`],
       'credentials and data access',
       'Move secrets to the keychain and narrow folder access.',

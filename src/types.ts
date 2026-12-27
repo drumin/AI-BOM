@@ -502,5 +502,7 @@ export interface Inventory {
   /** What this scan did not look at, so a clean result is not mistaken for a complete one. */
   coverage?: { gaps: { what: string; why: string }[] };
   /** Approved-state tracking summary (trust-on-first-use pins; see `ai-bom pin`). */
+  /** Secrets that sit in transcripts, shell history and approval rules: counts and paths only, never values. */
+  secretsAtRest?: { scanned: number; skipped: number; files: { file: string; store: string; secrets: number; occurrences: number; kinds: Record<string, number> }[] };
   approvals?: { tracked: number; changed: number; untracked: number; adopted: number; note?: string };
 }

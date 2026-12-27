@@ -1,6 +1,7 @@
 import type { Collector } from '../collector.js';
 import type { ClientId } from '../types.js';
 import { claudeCode } from './claude-code.js';
+import { approvalScanner } from './approvals.js';
 import { claudeDesktop } from './claude-desktop.js';
 import { otherScanners } from './others.js';
 import { widerScanners } from './wider.js';
@@ -16,7 +17,7 @@ export interface Scanner {
   scanProject?(col: Collector, dir: string): Promise<void>;
 }
 
-export const scanners: Scanner[] = [claudeCode, claudeDesktop, ...otherScanners, ...widerScanners];
+export const scanners: Scanner[] = [claudeCode, claudeDesktop, ...otherScanners, approvalScanner, ...widerScanners];
 
 /** Files/dirs whose presence marks a directory as a project with AI config (for --discover). */
 export const PROJECT_MARKERS = [

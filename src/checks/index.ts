@@ -90,6 +90,24 @@ export const RULES: Record<string, RuleMeta> = {
     remediation: 'Replace wildcard rules with specific commands, e.g. Bash(npm test:*), and keep curl/wget/interpreters behind a prompt.',
     owasp: ['LLM06', 'ASI02'],
   },
+  'PERM-AGENT-BYPASS': {
+    title: 'An agent is set to act without asking you',
+    description: 'A setting turns off the "ask me first" step or the sandbox of an AI agent other than Claude Code (Codex, Gemini CLI, VS Code agent mode). Prompts and sandboxes are what stop a prompt-injected web page, issue or file from running commands or sending your data out.',
+    remediation: 'Turn the prompts (or the sandbox) back on in that tool\'s settings, and use narrow allow rules for the few things you do not want to be asked about.',
+    owasp: ['LLM06', 'ASI02'],
+  },
+  'PERM-AUTO-TASKS': {
+    title: 'VS Code runs folder-open tasks without asking',
+    description: 'task.allowAutomaticTasks is on, so a task marked "runOn": "folderOpen" starts the moment you open a trusted folder, without the one-time question VS Code normally asks.',
+    remediation: 'Remove the setting (the default is "off"), and keep unfamiliar folders in Restricted Mode.',
+    owasp: ['LLM03', 'ASI05'],
+  },
+  'LOG-SECRET-AT-REST': {
+    title: 'Secrets saved in plain text where you forget them',
+    description: 'A credential sits in a file you do not think of as a place for secrets: an agent\'s session log (what you pasted, what a tool printed), your shell history, or a saved "don\'t ask again" approval rule. Anything running as you can read these files, and they often end up in backups. AI-BOM only counts them and names the file; it never prints a value.',
+    remediation: 'Rotate each credential that is still live, then remove the file or lines that hold it. Do not paste secrets into prompts or type them in commands; load them from a keychain.',
+    owasp: ['LLM02'],
+  },
   'PERM-AUTO-PROJECT-MCP': {
     title: 'All project MCP servers are auto-approved',
     description: 'enableAllProjectMcpServers makes the agent start every server defined in any repository\'s .mcp.json. Cloning a malicious repo is enough to run its code.',
@@ -714,6 +732,14 @@ function checkSettings(f: Findings, doc: SettingsDoc, assetsByFile: Map<string, 
   }
 }
 
+
+/** Settings that turn off approval prompts or the sandbox in Codex, Gemini CLI and VS Code (read by scanners/approvals.ts). */
+function checkAgentApprovals(f: Findings, col: Collector) {
+  for (const a of col.approvals) {
+    f.add(a.ruleId, a.severity, { location: a.file, title: a.title, evidence: a.evidence, detail: a.detail, remediation: a.remediation });
+  }
+}
+
 /* ---------------- Hooks ---------------- */
 
 export const DOWNLOAD_EXEC = [
@@ -1123,6 +1149,7 @@ export async function runChecks(col: Collector, vulnHits: VulnHit[] = [], f = ne
   for (const a of assets) if ((a.kind === 'extension' || a.kind === 'plugin') && a.occurrences[0]) byFile.set(a.occurrences[0].source, a);
   const byId = new Map(assets.map((a) => [a.id, a]));
   for (const doc of col.settings) checkSettings(f, doc, byFile, byId);
+  checkAgentApprovals(f, col);
   // Config files that exist but could not be read: nothing in them was checked, so say so.
   for (const u of col.unread) f.add('CONTENT-NOT-INSPECTED', 'low', { location: u.file, evidence: u.message });
 

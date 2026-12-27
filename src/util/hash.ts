@@ -4,6 +4,11 @@ export function shortHash(...parts: string[]): string {
   return createHash('sha256').update(parts.join('\u0000')).digest('hex').slice(0, 12);
 }
 
+/** 128 bits (32 hex characters): what content fingerprints use, so two different contents never share one in practice. */
+export function longHash(...parts: string[]): string {
+  return createHash('sha256').update(parts.join('\u0000')).digest('hex').slice(0, 32);
+}
+
 /** JSON with object keys sorted, so the same data always gives the same text (and hash). */
 export function stableJson(value: unknown): string {
   const walk = (v: unknown): unknown => {

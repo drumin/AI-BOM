@@ -1,5 +1,10 @@
 # Example: check AI agent configuration on every pull request.
 # Copy this file into your own repository's .github/workflows/.
+#
+# A pull request can edit this workflow file itself (for example to set fail-on: never), and a check that the
+# change under review can switch off is only advice. To make it binding, turn on branch protection with this job
+# as a required status check, or run it as an organization-level required workflow, and require review for
+# changes under .github/workflows/ (CODEOWNERS).
 name: ai-bom
 
 on:
@@ -15,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: drumin/ai-scanner@main
+      - uses: drumin/ai-scanner@v1.0.0   # placeholder: pin a release tag or a full commit SHA, not a branch
         with:
           fail-on: dangerous
 
@@ -33,7 +38,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base
-      - uses: drumin/ai-scanner@main
+      - uses: drumin/ai-scanner@v1.0.0   # placeholder: pin a release tag or a full commit SHA, not a branch
         with:
           path: head
           baseline-dir: base

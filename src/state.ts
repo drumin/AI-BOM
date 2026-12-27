@@ -230,7 +230,7 @@ export async function exportState(file: string): Promise<string[]> {
 }
 
 /** Restore a backup. Triage decisions, approvals and connectors are merged; existing entries win unless `replace`. */
-export async function importState(file: string, replace = false): Promise<string[]> {
+export async function importState(file: string, replace = false, notes: string[] = []): Promise<string[]> {
   const b = await readJsonFile<Backup>(file);
   if (!b || b.kind !== 'ai-bom-state' || typeof b.files !== 'object') throw new Error(`${file} is not an ai-bom state export.`);
   const done: string[] = [];
@@ -244,10 +244,21 @@ export async function importState(file: string, replace = false): Promise<string
       const clean = cleanTriageEntries(incoming.entries);
       merged = { version: 1, entries: replace ? clean : { ...clean, ...cleanTriageEntries(current.entries) } };
     } else if (n === 'pins.json') {
-      // Approvals only carry over when they were made with the same hashing; existing approvals win unless `replace`.
-      if (incoming.hashVersion !== HASH_VERSION) continue;
-      const clean = cleanPins(incoming.pins);
-      merged = { version: 2, hashVersion: HASH_VERSION, pins: replace ? clean : { ...clean, ...cleanPins(current.pins) } };
+      // Approvals only carry over when they were made with the same hashing. A backup cannot switch tracking off
+      // ("not tracked" entries are dropped) or approve nothing (entries without parts are dropped); existing approvals
+      // win unless `replace`. What is not carried over is adopted from this computer on its next scan.
+      const raw = incoming.pins && typeof incoming.pins === 'object' ? Object.entries(incoming.pins as Record<string, { untracked?: unknown; hashVersion?: unknown }>) : [];
+      const sameScheme = (e: { hashVersion?: unknown } | null) => (typeof e?.hashVersion === 'number' ? e.hashVersion : incoming.hashVersion) === HASH_VERSION;
+      const clean = cleanPins(Object.fromEntries(raw.filter(([, e]) => sameScheme(e))), { fileHashVersion: HASH_VERSION });
+      const untracked = raw.filter(([, e]) => e?.untracked).length;
+      const otherScheme = raw.filter(([, e]) => !sameScheme(e)).length;
+      const dropped = raw.length - Object.keys(clean).length - otherScheme;
+      if (untracked) notes.push(`Ignored ${untracked} "not tracked" choice(s) in the backup; tracking cannot be switched off by importing.`);
+      if (otherScheme) notes.push(`Skipped ${otherScheme} approval(s) made with an older way of hashing; they are re-approved from this computer on the next scan.`);
+      if (dropped - untracked > 0) notes.push(`Dropped ${dropped - untracked} approval(s) that were empty or not valid.`);
+      if (!Object.keys(clean).length) continue;
+      const here = cleanPins(current.pins, { keepUntracked: true, fileHashVersion: typeof current.hashVersion === 'number' ? current.hashVersion : 0 });
+      merged = { version: 2, hashVersion: HASH_VERSION, pins: replace ? clean : { ...clean, ...here } };
     } else if (!replace && n === 'attestations.json') {
       merged = { version: 1, entries: { ...(incoming.entries as object), ...(current.entries as object) } };
     } else if (!replace && n === 'connectors.json') {

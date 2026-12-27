@@ -134,17 +134,22 @@ Both are raised to high when that agent runs with approval prompts turned off: C
 - **Offline:** lookalike package names one or two characters away from well-known MCP packages (`TRUST-TYPOSQUAT`). Also "rug pulls", below.
 - **Approved state ("changed since you approved it").** The first time AI-BOM sees a server's tools, a skill (its `SKILL.md` and every bundled script), an agent or command, a hook (its command and the scripts it runs) or an instruction file (`CLAUDE.md`, `AGENTS.md`, `.cursor/rules`…), it records a hash of each part as the approved state. A later scan that finds something different reports it, and **keeps reporting it on every scan until you approve the new version**, so missing the one scan that showed the change does not hide it:
   - an MCP server's tools: name, description, parameters, and (after `ai-bom inspect`) the input schema and annotations the running server sends; added and removed tools too (`TRUST-TOOLS-CHANGED`; medium when something changed, low when tools were only added or removed);
-  - skills, agents, commands, hooks and instruction files (`TRUST-CONTENT-CHANGED`; medium, low for instruction files and for removals);
-  - an asset that appears for the first time is *new*, not *changed*: it is taken as approved on that scan. The first scan after upgrading from the old `tool-hashes.json` baseline does the same for everything, with a note.
+  - an MCP server's setup too: its command, arguments, pinned version, address and variable names (`TRUST-TOOLS-CHANGED`, medium). A server whose approved tools can no longer be read (its code is gone, or it now registers tools only when it runs) is reported as "tools no longer readable" (low) instead of being skipped, and stays reported until the tools can be read again or you approve it; with `--no-tool-analysis` tools are unknown and nothing is reported about them;
+  - skills, agents, commands, hooks (the command and the scripts it runs) and instruction files (`TRUST-CONTENT-CHANGED`; medium, low for instruction files and for removals). A skill is hashed in full (names sorted; files past the first 200 as one combined fingerprint; files over 8 MB by their bytes; a link also by where it leads; `.DS_Store`, `Thumbs.db` and `__pycache__` ignored; Windows and Unix line endings the same). Hook scripts are named relative to the project, and a plugin's own files without the version folder, so an update or another checkout does not change every name;
+  - an asset that appears for the first time is *new*, not *changed*: it is taken as approved on that scan. Editing a hook's command or a server's command, arguments or version is *changed*: the approval is found again by what stays the same (kind, name and where it is configured), not by the id, which those edits change. The first scan after upgrading from the old `tool-hashes.json` baseline does the same for everything, with a note.
 
   ```bash
   ai-bom pin                  # what changed since you approved it, and what it means
   ai-bom pin <name|id>        # approve the current version of one (after reading what changed)
-  ai-bom pin --all            # approve every changed item
+  ai-bom pin --plugin <name>  # approve every changed item that came with one plugin (after an update you read)
+  ai-bom pin --kind skill     # ... or every changed item of one kind (skill, hook, instructions, mcp-server...)
+  ai-bom pin --all            # approve every changed item (asks first in a terminal; --yes skips it, scripts are not asked)
   ai-bom unpin <name|id>      # stop tracking one, for a skill or CLAUDE.md you edit all the time
   ```
 
-  `ai-bom triage accept` on one of these findings also approves the new version, in the terminal and in the dashboard. `watch` sends one notification per distinct change. Only hashes are stored (`~/.ai-bom/pins.json`, never content), and the file is part of `ai-bom state export/import`. A server whose tools cannot be read right now (code not on disk, `--no-tool-analysis`) is skipped, not reported as having lost its tools. Remote servers' tool lists are never fetched, so they are not covered.
+  `ai-bom triage accept` on one of these findings also approves the new version, in the terminal and in the dashboard. That approves *everything* that is different in that asset now, not only the part the finding lists, and a time limit (`--until`) does not apply to the approval; the finding text says so. `watch` sends one notification per distinct change (three at a time; the rest on the next run). Only hashes (128 bits) are stored (`~/.ai-bom/pins.json`, never content), and the file is part of `ai-bom state export/import`; an import cannot switch tracking off or carry empty entries, and says what it dropped. Remote servers' tool lists are never fetched, so they are not covered.
+
+  When AI-BOM changes how it hashes, your approvals are kept: assets that are unchanged are re-recorded quietly, anything different stays reported, and the old file is copied to `pins.json.bak`. When only the way tools are read out of code changed, tool fingerprints are refreshed with a note (tools added or removed are still reported). A `pins.json` that cannot be read or parsed is an error, not "nothing approved": nothing is adopted or overwritten until you fix or move it. `ai-bom pin <name>` takes an exact name or id; a short word never matches by accident.
 - **Online (`--online`):**
   - npm / PyPI metadata: first publish date, maintainers, source repository, license, build provenance, install scripts and deprecation;
   - whether the server is listed in the **official MCP Registry**, where the publisher proved they own that name.
@@ -316,7 +321,7 @@ MCP servers a repository ships and starts by a relative path (`node ./server.js`
 
 With `--install-hook`, Claude Code shows a warning at session start in risky projects and tells the model to treat repository instructions as untrusted.
 
-**Only what is new: `--baseline` and `ai-bom diff`.** An old repository is rarely clean; what matters in a pull request is what it adds. `check --baseline <file>` (a file saved earlier by `check --json` or `scan --json`) reports only assets that are new or changed since then and findings that are new, and the verdict and exit code (0 safe, 1 review, 2 dangerous) are about those alone. `--fail-on-verdict dangerous|review|never` chooses what fails: `dangerous` lets "review" pass. A baseline that is missing or not a scan exits 3. Baselines made in a different checkout still line up: assets match by id, then by kind, name and project-relative path.
+**Only what is new: `--baseline` and `ai-bom diff`.** An old repository is rarely clean; what matters in a pull request is what it adds. `check --baseline <file>` (a file saved earlier by `check --json` or `scan --json`) reports only assets that are new or changed since then and findings that are new, and the verdict and exit code (0 safe, 1 review, 2 dangerous) are about those alone. A new or changed MCP server, hook, skill, agent, command, instruction file or plugin always counts as at least *review* (`BASELINE-NEW-ASSET`, `BASELINE-CHANGED-ASSET`, medium), even when it raises no finding of its own: a rewritten tool description or a new server is not "safe" just because no rule matched it. A baseline from an older AI-BOM, which has no fingerprints, is never "safe" either. Findings are matched by rule, asset, file and evidence, not by line number, so adding lines above a known finding does not make it new; a finding that now appears twice where it appeared once is one new finding. `--fail-on-verdict dangerous|review|never` chooses what fails: `dangerous` lets "review" pass. A baseline that is missing, malformed (every asset and finding is checked) or not a scan exits 3, as does any failure of the check itself; callers must treat anything above 2 as an error, never as a verdict. Baselines made in a different checkout still line up: assets match by id, then by kind, name and project-relative path.
 
 ```bash
 ai-bom diff old.json new.json            # added, removed and changed assets; new and resolved findings
@@ -324,14 +329,14 @@ ai-bom diff old.json                     # the same, against a fresh scan of thi
 ai-bom diff old.json new.json --json     # for scripts; --fail-on high exits 1 if a new finding is at least high
 ```
 
-"Changed" means the content fingerprint of an asset differs (a skill's bundled script, an instruction file, a hook script, an MCP server's tools or its command, arguments, address or variable *names*). The fingerprints are hashes, and everything else in a saved scan is redacted the same way as in the dashboard, so a baseline file is safe to commit (a test plants fake secrets to prove it). A baseline made by an older AI-BOM has no fingerprints, and `diff` says so.
+"Changed" means the content fingerprint of an asset differs (a skill's bundled script, an instruction file, a hook script, an MCP server's tools or its command, arguments, address or variable *names*). The fingerprints are hashes, and everything else in a saved scan is redacted the same way as in the dashboard, so a baseline file is safe to commit (a test plants fake secrets in tool and parameter descriptions, hooks, commands, URLs, file names and instruction files to prove it). The one exception is a token typed into the name of the folder an asset lives in: asset locations are kept as they are because fixes need them. A baseline made by an older AI-BOM has no fingerprints, and `diff` says so.
 
-**Git pre-commit hook.** [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) defines `ai-bom-check`, which runs on commits that touch `.mcp.json`, `.claude/`, `.cursor/`, `.vscode/`, `AGENTS.md` or `CLAUDE.md` and blocks the commit when the verdict is dangerous. It runs the `ai-bom` command on your PATH (install it permanently first):
+**Git pre-commit hook.** [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) defines `ai-bom-check`, which runs on commits that touch `.mcp.json`, `.claude/`, `.cursor/`, `.vscode/`, `.roo/`, `.codex/`, `.gemini/`, `.windsurf/`, `.cline/`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.github/copilot-instructions.md`, `.github/instructions/`, `AGENTS.md`, `CLAUDE.md` or `GEMINI.md` and blocks the commit when the verdict is dangerous. It runs the `ai-bom` command on your PATH (install it permanently first):
 
 ```yaml
 repos:
   - repo: https://github.com/drumin/ai-scanner
-    rev: main
+    rev: v1.0.0   # placeholder: use a release tag or a full commit SHA, never a branch
     hooks:
       - id: ai-bom-check
         args: [--baseline, .ai-bom-baseline.json]   # optional: only what is new
@@ -424,6 +429,7 @@ Each rule maps to the [OWASP Top 10 for LLM Applications (2025)](https://genai.o
 | `MODEL-SERVER-EXPOSED`, `MCP-UNLISTED-RUNNING` | From the running processes and open ports: a model server (Ollama, llama.cpp, LM Studio…) reachable from other computers; a program that looks like an MCP server but is in no config. Read with `ps` and `lsof`, only when scanning this computer's own home folder |
 | `COMBO-LETHAL-TRIFECTA`, `COMBO-SHELL-UNTRUSTED` | Dangerous combinations. Rated high when the agent runs without approval prompts (Claude Code `bypassPermissions`, or any of the settings above); in that case, or when an allow rule pre-approves them, the agent's built-in web and shell tools count as legs too |
 | `TRUST-TOOLS-CHANGED`, `TRUST-CONTENT-CHANGED` | A server's tools, or a skill, agent, command, hook (and its scripts) or instruction file, is different from the version you approved ("rug pull"). Stays until you run `ai-bom pin` |
+| `BASELINE-NEW-ASSET`, `BASELINE-CHANGED-ASSET` | Only with `check --baseline`: a server, hook, skill, agent, command, instruction file or plugin that is new or whose content changed since the baseline, even with no finding of its own. Medium, so the verdict is at least review |
 | other `TRUST-*` | Typosquats, install scripts, very new/deprecated packages, no source repository |
 | `VULN-KNOWN`, `VULN-POSSIBLE`, `VULN-MALICIOUS` | Known CVEs / malware in the package an MCP server runs |
 | `DEP-VULN`, `DEP-LICENSE` | Vulnerable or strong-copyleft dependencies installed with an MCP server |
@@ -462,7 +468,7 @@ The dashboard's **Export** menu offers the same reports. Muted findings appear i
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: drumin/ai-scanner@main
+- uses: drumin/ai-scanner@v1.0.0   # placeholder: pin a release tag or a full commit SHA, not a branch
   with:
     fail-on: dangerous      # or: review, never
 ```
@@ -470,14 +476,14 @@ The dashboard's **Export** menu offers the same reports. Muted findings appear i
 To fail only on what a pull request adds, compare with the base branch (two checkouts, as in the example workflow):
 
 ```yaml
-- uses: drumin/ai-scanner@main
+- uses: drumin/ai-scanner@v1.0.0
   with:
     path: head
     baseline-dir: base      # or baseline: a saved `ai-bom check --json` file
     fail-on-new: review     # dangerous | review | never (default never); fail-on still covers the whole repository
 ```
 
-The `new-verdict` output holds the verdict about new or changed findings only. See [`action.yml`](action.yml) and [`docs/example-workflow.yml`](docs/example-workflow.yml).
+Inputs are validated before anything runs: a typo in `fail-on` or `fail-on-new`, setting both `baseline` and `baseline-dir`, or `fail-on-new` without a baseline fails the job instead of silently never failing. An `ai-bom` exit code above 2 (a malformed baseline, a crash) fails the job; it is never read as "review". The decision logic lives in [`scripts/ci/`](scripts/ci) and is tested. A pull request can edit the workflow file itself, so a check it can switch off is only advice: make the job a required status check (branch protection) or an organization required workflow, and require review for `.github/workflows/` (CODEOWNERS). The `new-verdict` output holds the verdict about new or changed findings and assets only. See [`action.yml`](action.yml) and [`docs/example-workflow.yml`](docs/example-workflow.yml).
 
 Each scan is compared with the previous one, stored in `~/.ai-bom/last-scan.json` (asset IDs and names only). New and removed assets are highlighted, which is how forgotten "shadow AI" shows up over time. Use `--no-history` to turn this off.
 

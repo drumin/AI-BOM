@@ -2,7 +2,7 @@
 #
 #   repos:
 #     - repo: https://github.com/drumin/ai-scanner
-#       rev: main
+#       rev: v1.0.0   # placeholder: use a release tag or a full commit SHA, never a branch name like main
 #       hooks:
 #         - id: ai-bom-check
 #           # Optional: only report what is new since a saved `ai-bom check . --json > .ai-bom-baseline.json`
@@ -16,4 +16,4 @@
   entry: ai-bom check . --fail-on-verdict dangerous
   language: system
   pass_filenames: false
-  files: '(^|/)(\.mcp\.json|\.claude/|\.cursor/|\.vscode/|AGENTS\.md$|CLAUDE\.md$)'
+  files: '(^|/)(\.mcp\.json|\.claude/|\.cursor/|\.vscode/|\.roo/|\.codex/|\.gemini/|\.windsurf/|\.cline/|\.github/copilot-instructions\.md$|\.github/instructions/|\.cursorrules$|\.windsurfrules$|\.clinerules$|AGENTS\.md$|CLAUDE\.md$|GEMINI\.md$)'

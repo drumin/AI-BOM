@@ -6,6 +6,7 @@ import type { Findings } from '../checks/index.js';
 import { analyzeFile, newReport } from '../checks/capabilities.js';
 import { asString, isObject, readStructured, readSmallText } from '../util/fs.js';
 import { readShellExports, type ShellExport } from '../scanners/shell.js';
+import { redactText } from '../util/secrets.js';
 
 /**
  * What your hooks actually do, in plain words, and where your agent's
@@ -109,7 +110,9 @@ export async function explainHooks(col: Collector, f: Findings): Promise<void> {
     for (const m of command.matchAll(/https?:\/\/([A-Za-z0-9.-]+)/g)) if (!/^(localhost|127\.0\.0\.1)$/.test(m[1])) report.domains.add(m[1].toLowerCase());
     const sendsTo = [...report.domains].sort();
     const network = caps.includes('network') || sendsTo.length > 0;
-    const run = scripts.length ? `runs ${scripts.map((s) => path.basename(s)).join(', ')}` : `runs \`${command.length > 60 ? command.slice(0, 59) + '…' : command}\``;
+    // Secrets are masked before the command is shortened, or a cut-off token would no longer be recognised.
+    const shown = redactText(command);
+    const run = scripts.length ? `runs ${scripts.map((s) => path.basename(s)).join(', ')}` : `runs \`${shown.length > 60 ? shown.slice(0, 59) + '…' : shown}\``;
     const dest = sendsTo.length ? `${sensitive ? 'sends data to' : 'contacts'} ${sendsTo.join(', ')}` : network ? 'makes network requests (destination set at runtime)' : '';
     const explanation: HookExplanation = {
       trigger,

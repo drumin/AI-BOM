@@ -322,6 +322,8 @@ export interface Asset {
    * server-controlled parts, to hold an approved state (see trust/pins.ts).
    */
   hashes?: Record<string, string>;
+  /** Hash of where the asset is configured (kind, name, file), the same when a command or version is edited; finds its approval again (trust/pins.ts). */
+  identity?: string;
   /** Approved-state tracking: what changed since you last approved this asset (`ai-bom pin`). */
   approval?: Approval;
 }
@@ -335,6 +337,8 @@ export interface Approval {
   changed: string[];
   added: string[];
   removed: string[];
+  /** The approved tools can no longer be read from the server (it may register them at run time). */
+  unreadable?: true;
 }
 
 export interface Usage {
@@ -506,5 +510,5 @@ export interface Inventory {
   /** Approved-state tracking summary (trust-on-first-use pins; see `ai-bom pin`). */
   /** Secrets that sit in transcripts, shell history and approval rules: counts and paths only, never values. */
   secretsAtRest?: { scanned: number; skipped: number; files: { file: string; store: string; secrets: number; occurrences: number; kinds: Record<string, number> }[] };
-  approvals?: { tracked: number; changed: number; untracked: number; adopted: number; note?: string };
+  approvals?: { tracked: number; changed: number; untracked: number; adopted: number; note?: string; /** The approved-state file could not be read; nothing was adopted or compared. */ error?: string };
 }

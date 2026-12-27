@@ -197,8 +197,9 @@ const SKIP_DIRS = new Set([
  * List files under `root` (relative paths), bounded by depth and count.
  * Symlinks are followed (skills are often symlinked in from a repo); the
  * real path of every visited directory is tracked so cycles terminate.
+ * Entries are visited in name order, so the files kept under the cap are the same on every machine.
  */
-export async function walkFiles(root: string, maxDepth = 4, maxFiles = 200): Promise<string[]> {
+export async function walkFiles(root: string, maxDepth = 4, maxFiles = 200, skip?: (name: string) => boolean): Promise<string[]> {
   const out: string[] = [];
   const seen = new Set<string>();
   async function visit(dir: string, depth: number) {
@@ -216,8 +217,11 @@ export async function walkFiles(root: string, maxDepth = 4, maxFiles = 200): Pro
     } catch {
       return;
     }
+    // Sorted, so which files fit under the cap does not depend on the order the disk lists them in.
+    entries.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
     for (const e of entries) {
       if (out.length >= maxFiles) return;
+      if (skip?.(e.name)) continue;
       const full = path.join(dir, e.name);
       let isDirectory = e.isDirectory();
       let isFile = e.isFile();

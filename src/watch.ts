@@ -33,7 +33,7 @@ export interface Change {
 export function diff(inv: Inventory, prev: WatchState | undefined): { changes: Change[]; state: WatchState } {
   const alerts = inv.findings.filter((f) => !f.muted && severityRank(f.severity) <= severityRank('high'));
   const drifted = inv.assets.filter((a) => a.approval?.status === 'changed');
-  const signature = (a: Asset) => `${a.id}:${shortHash(...(a.approval?.changed ?? []), '|', ...(a.approval?.added ?? []), '|', ...(a.approval?.removed ?? []))}`;
+  const signature = (a: Asset) => `${a.id}:${shortHash(...(a.approval?.changed ?? []), '|', ...(a.approval?.added ?? []), '|', ...(a.approval?.removed ?? []), a.approval?.unreadable ? '|unreadable' : '')}`;
   const state: WatchState = { assets: inv.assets.map((a) => a.id), alerts: alerts.map((f) => f.id), changed: drifted.map(signature), at: inv.scannedAt };
   if (!prev) return { changes: [], state };
   const known = new Set(prev.assets);
@@ -52,8 +52,11 @@ export function diff(inv: Inventory, prev: WatchState | undefined): { changes: C
   }
   // Something you approved is different now. The scan keeps reporting it; a notification goes out once per distinct change.
   const told = new Set(prev.changed ?? []);
-  for (const a of drifted.filter((x) => !told.has(signature(x))).slice(0, 3)) {
-    const what = [...a.approval!.changed.map((x) => `${x} changed`), ...a.approval!.added.map((x) => `${x} is new`), ...a.approval!.removed.map((x) => `${x} was removed`)];
+  const toTell = drifted.filter((x) => !told.has(signature(x))).slice(0, 3);
+  // Only what was actually announced is remembered as announced: a fourth drifted asset is announced on the next run, not lost.
+  state.changed = drifted.filter((x) => told.has(signature(x)) || toTell.includes(x)).map(signature);
+  for (const a of toTell) {
+    const what = [...a.approval!.changed.map((x) => `${x} changed`), ...a.approval!.added.map((x) => `${x} is new`), ...a.approval!.removed.map((x) => `${x} was removed`), ...(a.approval!.unreadable ? ['its tools can no longer be read'] : [])];
     changes.push({ title: `Changed since you approved it: ${a.name}`, body: `${what.slice(0, 3).join(', ')}. Review it, then run: ai-bom pin ${a.name}`.slice(0, 180) });
   }
   for (const f of newAlerts.slice(0, 3)) {

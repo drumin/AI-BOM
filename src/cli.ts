@@ -36,7 +36,7 @@ Usage:
                                (one file: against a fresh scan of this computer; --json, --fail-on <sev>)
   ai-bom pin                   Show what changed since you approved your servers' tools, skills, hooks
                                and instruction files (first sight counts as approved)
-  ai-bom pin <name|id>         Approve the current version of one (--all approves every changed one)
+  ai-bom pin <name|id>         Approve the current version of one (--plugin <name>, --kind <kind> or --all for several; --all asks first in a terminal)
   ai-bom unpin <name|id>       Stop tracking one (for something you edit often)
   ai-bom fix                   List findings with an automatic, reversible fix
   ai-bom fix <id|name>         Preview a fix, confirm, apply (--kind <fix>, --dry-run, --yes)
@@ -165,6 +165,7 @@ async function main() {
       once: { type: 'boolean' },
       interval: { type: 'string' },
       kind: { type: 'string' },
+      plugin: { type: 'string' },
       yes: { type: 'boolean', short: 'y' },
       'dry-run': { type: 'boolean' },
       force: { type: 'boolean' },

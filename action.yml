@@ -41,6 +41,14 @@ runs:
     - uses: actions/setup-node@v4
       with:
         node-version: 22
+    - name: Check inputs
+      shell: bash
+      env:
+        FAIL_ON: ${{ inputs.fail-on }}
+        FAIL_ON_NEW: ${{ inputs.fail-on-new }}
+        BASELINE: ${{ inputs.baseline }}
+        BASELINE_DIR: ${{ inputs.baseline-dir }}
+      run: bash "${{ github.action_path }}/scripts/ci/validate.sh" "$FAIL_ON" "$FAIL_ON_NEW" "$BASELINE" "$BASELINE_DIR"
     - name: Build ai-bom
       shell: bash
       working-directory: ${{ github.action_path }}
@@ -56,7 +64,7 @@ runs:
         node "${{ github.action_path }}/dist/cli.js" check "$TARGET" --sarif "$SARIF"
         code=$?
         set -e
-        case $code in 0) v=safe;; 1) v=review;; 2) v=dangerous;; *) echo "ai-bom failed (exit $code)"; exit $code;; esac
+        v=$(bash "${{ github.action_path }}/scripts/ci/verdict.sh" "$code")
         echo "verdict=$v" >> "$GITHUB_OUTPUT"
     - name: Upload to code scanning
       if: always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''
@@ -83,7 +91,7 @@ runs:
         node "${{ github.action_path }}/dist/cli.js" check "$TARGET" --baseline "$BASELINE"
         code=$?
         set -e
-        case $code in 0) v=safe;; 1) v=review;; 2) v=dangerous;; *) echo "::error::ai-bom could not compare with the baseline (exit $code)"; exit $code;; esac
+        v=$(bash "${{ github.action_path }}/scripts/ci/verdict.sh" "$code")
         echo "verdict=$v" >> "$GITHUB_OUTPUT"
     - name: Apply fail-on-new
       if: inputs.baseline != '' || inputs.baseline-dir != ''
@@ -91,16 +99,10 @@ runs:
       env:
         VERDICT: ${{ steps.baseline.outputs.verdict }}
         FAIL_ON_NEW: ${{ inputs.fail-on-new }}
-      run: |
-        if [ "$FAIL_ON_NEW" = "review" ] && [ "$VERDICT" != "safe" ]; then echo "::error::AI-BOM: new or changed findings make the verdict $VERDICT"; exit 1; fi
-        if [ "$FAIL_ON_NEW" = "dangerous" ] && [ "$VERDICT" = "dangerous" ]; then echo "::error::AI-BOM: new or changed findings make the verdict dangerous"; exit 1; fi
-        echo "AI-BOM, new since the baseline: $VERDICT"
+      run: bash "${{ github.action_path }}/scripts/ci/gate.sh" fail-on-new "$VERDICT" "$FAIL_ON_NEW"
     - name: Apply fail-on
       shell: bash
       env:
         VERDICT: ${{ steps.check.outputs.verdict }}
         FAIL_ON: ${{ inputs.fail-on }}
-      run: |
-        if [ "$FAIL_ON" = "review" ] && [ "$VERDICT" != "safe" ]; then echo "::error::AI-BOM verdict: $VERDICT"; exit 1; fi
-        if [ "$FAIL_ON" = "dangerous" ] && [ "$VERDICT" = "dangerous" ]; then echo "::error::AI-BOM verdict: dangerous"; exit 1; fi
-        echo "AI-BOM verdict: $VERDICT"
+      run: bash "${{ github.action_path }}/scripts/ci/gate.sh" fail-on "$VERDICT" "$FAIL_ON"

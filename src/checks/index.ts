@@ -414,13 +414,25 @@ export const RULES: Record<string, RuleMeta> = {
   'TRUST-TOOLS-CHANGED': {
     title: 'An MCP server\'s tools changed since you approved them',
     description: 'AI-BOM remembers what each server\'s tools (names, descriptions, parameters) looked like the first time it saw them. These are different now, or tools were added or removed. A server that quietly rewrites its tools after you approved it is known as a "rug pull". This stays on every scan until you approve the new version.',
-    remediation: 'Read the tools listed in the evidence. If the change is expected, approve it with `ai-bom pin <server>`; if not, remove the server.',
+    remediation: 'Read the tools listed in the evidence. If the change is expected, approve it with `ai-bom pin <server>`; if not, remove the server. Accepting this finding in triage does the same: it approves everything that is different now, not only the parts listed here, and a time limit does not apply to the approval.',
     owasp: ['LLM03', 'ASI04'],
   },
   'TRUST-CONTENT-CHANGED': {
     title: 'A skill, hook or instruction file changed since you approved it',
     description: 'AI-BOM remembers a fingerprint of each skill, agent, command, hook (and the scripts it runs) and instruction file (CLAUDE.md, AGENTS.md, rules) from the first time it saw it. This one is different now. Content that rewrites itself after you approved it is a "rug pull", and instruction files are a way to steer your agent. This stays on every scan until you approve the new version.',
-    remediation: 'Look at what changed (the files are listed in the evidence). If it is expected, approve it with `ai-bom pin <name>`; if not, restore or remove it. For a file you edit often, `ai-bom unpin <name>` stops tracking it.',
+    remediation: 'Look at what changed (the files are listed in the evidence). If it is expected, approve it with `ai-bom pin <name>`; if not, restore or remove it. For a file you edit often, `ai-bom unpin <name>` stops tracking it. Accepting this finding in triage also approves everything that is different now, not only the parts listed here, and a time limit does not apply to the approval.',
+    owasp: ['LLM03', 'ASI04'],
+  },
+  'BASELINE-NEW-ASSET': {
+    title: 'Something that your AI tools read or run is new since the baseline',
+    description: 'Compared with the saved baseline, this MCP server, hook, skill, agent, instruction file or plugin was not there before. Even with no finding of its own, it can change what your agent does, so a baseline check never calls it safe without a look.',
+    remediation: 'Read what it is and what it can do. If it is expected, save a new baseline (`ai-bom check . --json > baseline.json`) once the change is merged.',
+    owasp: ['LLM03', 'ASI04'],
+  },
+  'BASELINE-CHANGED-ASSET': {
+    title: 'Something that your AI tools read or run changed since the baseline',
+    description: 'Compared with the saved baseline, the content of this MCP server (its tools or how it is started), hook (its command or scripts), skill, agent, instruction file or plugin is different. A change with no finding of its own can still be a poisoned description or a new instruction, so a baseline check never calls it safe without a look.',
+    remediation: 'Read what changed (listed in the evidence). If it is expected, save a new baseline (`ai-bom check . --json > baseline.json`) once the change is merged.',
     owasp: ['LLM03', 'ASI04'],
   },
   'MODEL-PICKLE': {
@@ -510,7 +522,7 @@ export class Findings {
   ) {
     const meta = RULES[ruleId];
     // Text from a repository is shown in a terminal and in the dashboard: no escape sequences or other control characters get through.
-    opts = { ...opts, title: opts.title && plain(opts.title), detail: opts.detail && plain(opts.detail), location: opts.location && plain(opts.location) };
+    opts = { ...opts, title: opts.title && redactText(plain(opts.title)), detail: opts.detail && redactText(plain(opts.detail)), location: opts.location && redactText(plain(opts.location)) };
     const evidence = opts.evidence ? truncate(redactText(plain(opts.evidence.slice(0, 4096))), 180) : undefined;
     const id = shortHash(ruleId, opts.asset?.id ?? '', opts.location ?? '', evidence ?? '', opts.title ?? '');
     if (this.seen.has(id)) return;

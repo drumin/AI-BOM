@@ -412,6 +412,15 @@ function sanitizeAsset(a: Asset): Asset {
       headers: redactRecord(a.mcp.headers),
     };
     if (out.mcp.package) out.mcp.package = { ...out.mcp.package, name: redactText(out.mcp.package.name) };
+    // What a tool says about itself can carry a pasted token; the analysis already read the original text.
+    if (a.mcp.tools) {
+      out.mcp.tools = a.mcp.tools.map((t) => ({
+        ...t,
+        name: redactText(t.name),
+        ...(t.description !== undefined ? { description: redactText(t.description) } : {}),
+        ...(t.params ? { params: t.params.map((p) => ({ ...p, name: redactText(p.name), ...(p.description !== undefined ? { description: redactText(p.description) } : {}), ...(p.default !== undefined ? { default: redactText(p.default) } : {}), ...(p.enum ? { enum: p.enum.map(redactText) } : {}) })) } : {}),
+      }));
+    }
   }
   out.occurrences = a.occurrences.map((o) => ({
     ...o,
@@ -419,7 +428,12 @@ function sanitizeAsset(a: Asset): Asset {
     headers: redactRecord(o.headers),
     url: o.url && redactUrl(o.url),
   }));
-  if (a.hook) out.hook = { ...a.hook, command: redactText(a.hook.command) };
+  if (a.hook) {
+    const e = a.hook.explanation;
+    out.hook = { ...a.hook, command: redactText(a.hook.command), explanation: e && { ...e, summary: redactText(e.summary), scripts: e.scripts.map(redactText) } };
+  }
+  if (a.skill?.files) out.skill = { ...a.skill, files: a.skill.files.map(redactText) };
+  if (a.hashes) out.hashes = Object.fromEntries(Object.entries(a.hashes).map(([k, h]) => [redactText(k), h]));
   return out;
 }
 

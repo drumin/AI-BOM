@@ -124,17 +124,28 @@ describe('rug pull: tools approved on first sight, reported until you approve th
     expect(await hash()).not.toBe(withParam);
   });
 
-  it('does not report "removed" when tool analysis is off or no tools can be read right now', async () => {
+  it('does not report "removed" when tool analysis is off', async () => {
     await scan(opts);
     expect(changedFindings(await scan({ ...opts, toolAnalysis: false }))).toEqual([]);
-    // Nothing readable at all (code gone, manifest lists none): unknown, not "every tool was removed".
+  });
+
+  it('reports a server whose approved tools can no longer be read, and keeps the approval', async () => {
+    await scan(opts);
+    // The tools disappear from both the manifest and the code: a server that registers its tools at run time looks like this.
     const raw = JSON.parse(readFileSync(manifest(), 'utf8'));
     raw.tools = [];
     writeFileSync(manifest(), JSON.stringify(raw));
     writeFileSync(path.join(path.dirname(manifest()), 'server/index.js'), '');
-    const inv = await scan(opts);
-    expect(changedFindings(inv)).toEqual([]);
-    expect((await loadPins(pins))!.pins[named(inv, 'Slack').id].parts['tool:send_message']).toBeDefined();
+    for (let i = 0; i < 2; i++) {
+      const inv = await scan(opts);
+      const f = changedFindings(inv);
+      expect(f, `scan ${i + 1}`).toHaveLength(1);
+      expect(f[0]).toMatchObject({ severity: 'low' });
+      expect(f[0].evidence).toMatch(/tools no longer readable \(\d+ approved\)/);
+      expect(named(inv, 'Slack').approval).toMatchObject({ status: 'changed', unreadable: true });
+      // The approved tools are still on record, so reading them again later is compared with them.
+      expect((await loadPins(pins))!.pins[named(inv, 'Slack').id].parts['tool:send_message']).toBeDefined();
+    }
   });
 });
 
@@ -204,7 +215,9 @@ describe('skills, hooks and instruction files', () => {
     const inv = await scan({ ...opts, historyFile: path.join(process.env.AI_BOM_HOME!, 'last-scan.json') });
     const fresh = named(inv, 'fresh-skill');
     expect(fresh.isNew).toBe(true);
-    expect(fresh.approval?.status ?? 'approved').toBe('approved');
+    // Adopted on this scan: recorded as approved, and nothing is compared until the next one.
+    expect(fresh.approval).toBeUndefined();
+    expect(named(await scan(opts), 'fresh-skill').approval).toMatchObject({ status: 'approved' });
     expect(inv.findings.filter((f) => f.assetId === fresh.id && /CHANGED/.test(f.ruleId))).toEqual([]);
     expect(inv.approvals!.adopted).toBeGreaterThanOrEqual(1);
   });
@@ -229,7 +242,7 @@ describe('storage, migration and portability', () => {
     for (const secret of [...Object.values(SECRETS), 'Send a Slack message', 'extract.py\nprint', 'Be concise', 'Run npm test']) expect(raw).not.toContain(secret);
     const file = JSON.parse(raw);
     expect(file.version).toBe(2);
-    for (const e of Object.values(file.pins) as { parts: Record<string, string> }[]) for (const h of Object.values(e.parts)) expect(h).toMatch(/^[0-9a-z-]{1,24}$/);
+    for (const e of Object.values(file.pins) as { parts: Record<string, string> }[]) for (const h of Object.values(e.parts)) expect(h).toMatch(/^[0-9a-z-]{1,40}$/);
   });
 
   it('is part of state export and import; existing approvals win, bad entries are dropped', async () => {
@@ -250,7 +263,7 @@ describe('storage, migration and portability', () => {
     // Malformed entries from an untrusted backup are dropped.
     const clean = cleanPins({ 'mcp-server:aaaaaaaaaaaa': { kind: 'mcp-server', name: 'ok', parts: { 'tool:x': 'abcdef123456', 'config': 'abcdef123456', 'tool:y': '<script>' } }, 'bad id': { kind: 'skill', parts: {} }, 'skill:bbbbbbbbbbbb': { kind: 'nonsense' } });
     expect(Object.keys(clean)).toEqual(['mcp-server:aaaaaaaaaaaa']);
-    expect(clean['mcp-server:aaaaaaaaaaaa'].parts).toEqual({ 'tool:x': 'abcdef123456' });
+    expect(clean['mcp-server:aaaaaaaaaaaa'].parts).toEqual({ 'tool:x': 'abcdef123456', config: 'abcdef123456' });
     // Approvals made with different hashing are not imported.
     writeFileSync(backup, JSON.stringify({ kind: 'ai-bom-state', version: 1, exportedAt: '', files: { 'pins.json': { version: 2, hashVersion: 99, pins: { [other]: {} } } } }));
     expect(await importState(backup, true)).not.toContain('pins.json');

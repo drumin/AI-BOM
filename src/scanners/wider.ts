@@ -2,7 +2,8 @@ import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import type { Collector } from '../collector.js';
 import type { Scanner } from './index.js';
-import { exists, isDir, listDir, readSmallText } from '../util/fs.js';
+import { parse as parseJsonc, type ParseError as JsoncError } from 'jsonc-parser';
+import { exists, isDir, isObject, listDir, readSmallText, readTextChecked } from '../util/fs.js';
 import { shortHash } from '../util/hash.js';
 import { classifySecret, maskValue } from '../util/secrets.js';
 import { readShellExports, parseExports } from './shell.js';
@@ -426,24 +427,46 @@ export const browserExtensions: Scanner = {
 
 /* ---------------- Editor tasks that run on folder open ---------------- */
 
-/** VS Code / Cursor tasks with runOptions.runOn = "folderOpen" run as soon as a folder is opened. */
+/** The commands a task runs: its own (and any per-platform override), and those of the tasks it depends on. */
+function taskCommands(t: Record<string, unknown>, byLabel: Map<string, Record<string, unknown>>, seen = new Set<unknown>()): string[] {
+  if (seen.has(t) || seen.size > 20) return [];
+  seen.add(t);
+  const own = (x: Record<string, unknown>) => [x.command, ...(Array.isArray(x.args) ? x.args.map((a) => (isObject(a) ? a.value : a)) : [])].filter((v): v is string => typeof v === 'string').join(' ');
+  const out = [own(t), ...['windows', 'linux', 'osx'].map((k) => (isObject(t[k]) ? own(t[k] as Record<string, unknown>) : ''))];
+  const deps = t.dependsOn;
+  for (const d of Array.isArray(deps) ? deps : deps === undefined ? [] : [deps]) {
+    const label = typeof d === 'string' ? d : isObject(d) && typeof d.task === 'string' ? d.task : undefined;
+    const dep = label ? byLabel.get(label) : undefined;
+    if (dep) out.push(...taskCommands(dep, byLabel, seen));
+  }
+  return out.filter(Boolean);
+}
+
+/**
+ * VS Code / Cursor tasks with runOptions.runOn = "folderOpen" run as soon as a folder is opened.
+ * The file is JSONC (comments, trailing commas), read with jsonc-parser like VS Code does. One that
+ * cannot be parsed is reported as not inspected rather than skipped.
+ */
 export const autorunTasks: Scanner = {
   id: 'vscode',
   async scanProject(col, dir) {
     const file = path.join(dir, '.vscode', 'tasks.json');
-    const text = await readSmallText(file);
+    const { text, skipped } = await readTextChecked(file);
+    if (skipped) col.markUnread(file, skipped);
     if (!text) return;
-    let data: { tasks?: unknown };
-    try {
-      data = JSON.parse(text.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1'));
-    } catch {
+    const errors: JsoncError[] = [];
+    const data = parseJsonc(text, errors, { allowTrailingComma: true });
+    if (errors.length || !isObject(data)) {
+      col.markUnread(file, 'The file could not be parsed, so its tasks were not checked.');
       return;
     }
     if (!Array.isArray(data.tasks)) return;
-    data.tasks.forEach((t: Record<string, unknown>, i: number) => {
-      const run = t?.runOptions as Record<string, unknown> | undefined;
-      if (run?.runOn !== 'folderOpen') return;
-      const command = [t.command, ...(Array.isArray(t.args) ? t.args : [])].filter((x) => typeof x === 'string').join(' ');
+    const byLabel = new Map<string, Record<string, unknown>>();
+    for (const t of data.tasks) if (isObject(t) && typeof t.label === 'string') byLabel.set(t.label, t);
+    data.tasks.forEach((t, i) => {
+      const run = isObject(t) ? t.runOptions : undefined;
+      if (!isObject(t) || !isObject(run) || run.runOn !== 'folderOpen') return;
+      const command = taskCommands(t, byLabel).join(' ; ');
       if (!command) return;
       const name = typeof t.label === 'string' ? t.label : `task ${i + 1}`;
       col.client('vscode', 'VS Code');

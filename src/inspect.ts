@@ -2,9 +2,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
-import type { Asset, DeclaredTool } from './types.js';
-import { INJECTION } from './checks/index.js';
-import { scanHidden } from './analysis/hidden.js';
+import type { Asset, DeclaredTool, ToolParam } from './types.js';
+import { toolPoisoning } from './checks/index.js';
+import { paramsFromJsonSchema } from './analysis/schema.js';
 import { redactText } from './util/secrets.js';
 import { dataDir, readJsonFile, writeJsonFile } from './util/store.js';
 import { VERSION } from './scan.js';
@@ -34,14 +34,22 @@ export interface InspectResult {
   ok: boolean;
   error?: string;
   serverInfo?: { name?: string; version?: string };
-  tools: { name: string; description?: string; schemaChars: number }[];
+  tools: {
+    name: string;
+    description?: string;
+    schemaChars: number;
+    /** The input schema as the running server sent it (compact JSON, secrets redacted, shortened). */
+    schema?: string;
+    /** Names, descriptions, defaults and allowed values read from that schema. */
+    params?: ToolParam[];
+  }[];
   /** Tools the running server exposes that reading its code didn't find. */
   liveOnly: string[];
   /** Tools found in code that the running server didn't list. */
   staticOnly: string[];
   /** Tools whose runtime description differs from the one in code (computed at runtime). */
   changedDescriptions: string[];
-  /** Hidden characters / instruction text in live descriptions. */
+  /** Hidden characters / instruction text in live descriptions or parameter schemas (tool names). */
   poisoned: string[];
   /** Signs it tried to reach the network while starting. */
   networkAttempts: string[];
@@ -108,6 +116,9 @@ export async function localCommand(a: Asset, home: string): Promise<{ command: s
   if (!pkg || pkg.ecosystem === 'local' || pkg.ecosystem === 'binary') return { command: expand(m.command), args: (m.args ?? []).map(expand) };
   return undefined;
 }
+
+/** Most characters of one tool's input schema that are kept with a stored inspection. */
+const SCHEMA_KEEP = 20_000;
 
 const SECRET_DIRS = ['.ssh', '.aws', '.gnupg', '.kube', '.docker', '.config/gh', '.config/gcloud', 'Library/Keychains', 'Library/Application Support/Google/Chrome', 'Library/Application Support/Firefox', 'Library/Cookies'];
 
@@ -198,7 +209,17 @@ export async function inspectLive(a: Asset, home: string, staticTools: DeclaredT
       const res = await request(id, 'tools/list', cursor ? { cursor } : {});
       if (res.error) throw new Error((res.error as { message?: string }).message ?? 'tools/list failed');
       const r = res.result as { tools?: { name: string; description?: string; inputSchema?: unknown }[]; nextCursor?: string };
-      for (const t of r.tools ?? []) tools.push({ name: String(t.name), description: typeof t.description === 'string' ? t.description : undefined, schemaChars: JSON.stringify(t.inputSchema ?? {}).length });
+      for (const t of r.tools ?? []) {
+        const json = JSON.stringify(t.inputSchema ?? {});
+        const params = paramsFromJsonSchema(t.inputSchema);
+        tools.push({
+          name: String(t.name),
+          description: typeof t.description === 'string' ? t.description : undefined,
+          schemaChars: json.length,
+          schema: t.inputSchema === undefined ? undefined : redactText(json.length > SCHEMA_KEEP ? `${json.slice(0, SCHEMA_KEEP)}…` : json),
+          params: params.length ? params : undefined,
+        });
+      }
       cursor = r.nextCursor;
       if (!cursor) break;
     }
@@ -233,7 +254,7 @@ export async function inspectLive(a: Asset, home: string, staticTools: DeclaredT
     base.liveOnly = [...live.keys()].filter((n) => !st.has(n));
     base.staticOnly = staticTools.length ? [...st.keys()].filter((n) => !live.has(n)) : [];
     base.changedDescriptions = [...live.keys()].filter((n) => st.has(n) && st.get(n)!.description !== undefined && (st.get(n)!.description ?? '').trim() !== (live.get(n)!.description ?? '').trim());
-    base.poisoned = base.tools.filter((t) => scanHidden(`${t.name} ${t.description ?? ''}`) || INJECTION.some((re) => re.test(t.description ?? ''))).map((t) => t.name);
+    base.poisoned = base.tools.filter((t) => toolPoisoning(t).length).map((t) => t.name);
   }
   return base;
 }

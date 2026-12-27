@@ -109,6 +109,8 @@ export class Collector {
   readonly assets = new Map<string, Asset>();
   readonly settings: SettingsDoc[] = [];
   readonly errors: ScanError[] = [];
+  /** Config files that exist but could not be read or parsed, so nothing in them was checked. */
+  readonly unread: ScanError[] = [];
   readonly trace: TraceEntry[] = [];
 
   note(p: string, status: TraceEntry['status'], note?: string): void {
@@ -132,6 +134,11 @@ export class Collector {
 
   error(file: string, message: string): void {
     this.errors.push({ file, message });
+  }
+
+  /** A config file was found but not read. It is reported as not inspected, so a scan never calls it clean. */
+  markUnread(file: string, message: string): void {
+    this.unread.push({ file, message });
   }
 
   /** Add an asset occurrence; returns the merged asset's id. */

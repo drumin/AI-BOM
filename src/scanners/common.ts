@@ -33,6 +33,7 @@ export async function readConfig(col: Collector, file: string): Promise<Record<s
   } catch (e) {
     const msg = e instanceof ParseError || e instanceof TooLargeError ? e.message : `Could not read: ${(e as Error).message}`;
     col.error(file, msg);
+    col.markUnread(file, msg);
     col.note(file, 'error', msg);
     return undefined;
   }

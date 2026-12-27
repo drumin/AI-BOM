@@ -292,7 +292,9 @@ It scans only the repository's own files, never your user-level config, and runs
 
 - **What it sets up:** hooks, MCP servers, tasks that run on folder open;
 - **Findings,** such as a project settings file that redirects `ANTHROPIC_BASE_URL` to steal your key;
-- **A verdict:** safe (exit 0), review (1) or dangerous (2).
+- **A verdict:** safe (exit 0), review (1) or dangerous (2). Never "safe" for something it could not read: a config file it cannot parse, or one over 1 MB, is reported as `CONTENT-NOT-INSPECTED` and the verdict is at least review.
+
+MCP servers a repository ships and starts by a relative path (`node ./server.js`, `python scripts/x.py`, `${workspaceFolder}/…`, `${CLAUDE_PROJECT_DIR}/…`) are read too, so their tool descriptions and parameter schemas are checked. Only files inside the repository are read; a path or symlink that leads outside it is ignored.
 
 With `--install-hook`, Claude Code shows a warning at session start in risky projects and tells the model to treat repository instructions as untrusted.
 
@@ -369,9 +371,11 @@ Each rule maps to the [OWASP Top 10 for LLM Applications (2025)](https://genai.o
 | `MCP-SECRET`, `SETTINGS-SECRET`, `CONTENT-SECRET` | API keys and tokens pasted into config, extension settings or skill files |
 | `MCP-UNPINNED` | `npx -y pkg`, `@latest`, `uvx pkg`, `image:latest` |
 | `MCP-INSECURE-TRANSPORT`, `MCP-BROAD-FS`, `MCP-CONTAINER-PRIVILEGED`, `MCP-SHELL-COMMAND` | Plain-http remotes, whole-disk access, privileged containers, `sh -c` launchers |
-| `MCP-TOOL-POISONING`, `TOOL-BEHAVIOR-MISMATCH`, `TOOL-UNDECLARED`, `MCP-TOOL-SHADOWING` | Hidden instructions in tool descriptions; tools whose code does more than they say; tools missing from the manifest; a server reusing a trusted server's tool names ("tool shadowing") |
+| `MCP-TOOL-POISONING`, `TOOL-BEHAVIOR-MISMATCH`, `TOOL-UNDECLARED`, `MCP-TOOL-SHADOWING` | Hidden instructions in tool descriptions and in the whole parameter schema (names, descriptions, defaults, allowed values; read from zod `.describe()`, JSON Schema, FastMCP/pydantic `Field(...)` and the schema a sandboxed live run reports), including orders to read `~/.ssh`, cloud credentials or a keychain and pass the contents along; tools whose code does more than they say; tools missing from the manifest; a server reusing a trusted server's tool names ("tool shadowing") |
 | `PERM-BYPASS`, `PERM-BROAD-ALLOW`, `PERM-AUTO-PROJECT-MCP`, `SETTINGS-API-REDIRECT` | Prompts disabled, `Bash(*)`, auto-trusting every repo's servers, API traffic redirected to another host |
-| `HOOK-DATA-EGRESS`, `HOOK-NETWORK`, `HOOK-EXEC`, `AUTORUN-TASK` | Hooks that send your data out; hooks in general; tasks that run when a folder opens |
+| `HOOK-DATA-EGRESS`, `HOOK-NETWORK`, `HOOK-EXEC`, `AUTORUN-TASK` | Hooks that send your data out; hooks in general; tasks that run when a folder opens (`.vscode/tasks.json` is read as JSONC, so comments don't hide them) |
+| `HOOK-INLINE-CODE` | A hook, status line or helper set by the project you opened that runs code written on the command line (`python -c`, `node -e`, `bash -c`, `eval`, `base64 -d`). Medium, or high when the code starts programs, decodes a payload or touches credential files. Plain formatter and lint hooks stay low |
+| `PLUGIN-PROJECT-MARKETPLACE` | A project's `.claude/settings.json` that adds a plugin marketplace (`extraKnownMarketplaces`) or switches plugins on (`enabledPlugins`) |
 | `TELEMETRY-PROMPTS`, `TELEMETRY-EXPORT`, `TELEMETRY-INSECURE` | Prompt text exported to a collector; where telemetry goes; plain-http export |
 | `CONTENT-HIDDEN-UNICODE`, `CONTENT-PROMPT-INJECTION`, `CONTENT-DOWNLOAD-EXEC`, `CONTENT-SENSITIVE-PATHS` | Smuggled characters (text hidden in invisible Unicode tag characters is decoded and shown; emoji joiners and Thai/Persian spacing are not flagged), "ignore previous instructions", `curl … \| sh`, `~/.ssh` in skills and rules |
 | `SKILL-UNRESTRICTED-TOOLS`, `SKILL-EXFIL-PATTERN`, `SKILL-SUSPICIOUS-ENDPOINT` | Unrestricted `Bash`, credential-reading scripts that talk to the network, webhook.site/ngrok/raw IPs |

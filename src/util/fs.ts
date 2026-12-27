@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
 import { parse as parseToml } from 'smol-toml';
+import { parse as parseJsonc, type ParseError as JsoncError } from 'jsonc-parser';
 
 /** Skill/rule content bigger than this is not scanned (it is prose or small scripts). */
 export const MAX_FILE_BYTES = 1024 * 1024;
@@ -141,8 +142,12 @@ export async function readStructured(p: string): Promise<unknown | undefined> {
     if (ext === '.toml') return parseToml(text);
     try {
       return JSON.parse(text);
-    } catch {
-      return JSON.parse(stripJsonc(text));
+    } catch (e) {
+      // VS Code, Zed, Cursor and Claude Code accept comments and trailing commas.
+      const errors: JsoncError[] = [];
+      const data = parseJsonc(text, errors, { allowTrailingComma: true });
+      if (errors.length) throw e;
+      return data;
     }
   } catch (e) {
     throw new ParseError(`Could not parse ${path.basename(p)}: ${safeParseMessage((e as Error).message)}`);

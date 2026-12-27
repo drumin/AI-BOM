@@ -1,12 +1,13 @@
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import type { Collector } from '../collector.js';
-import type { Asset, Capability, DeclaredTool, ToolBehavior } from '../types.js';
+import type { Asset, Capability, DeclaredTool, ToolBehavior, ToolParam } from '../types.js';
 import type { Findings } from '../checks/index.js';
 import { CREDENTIAL_PATHS, SUSPICIOUS_HOSTS } from '../checks/capabilities.js';
 import { normalizePypi } from '../vulns/installed.js';
 import { compareVersions } from '../vulns/semver.js';
 import { isDir, listDir } from '../util/fs.js';
+import { jsParams, pyParams } from './schema.js';
 import { calledNames, firstString, functionBodies, identifiers, langOf, matchBracket, pyBlock, stringConstants, stringExpr, type Lang } from './code.js';
 
 /**
@@ -40,10 +41,12 @@ export async function readSources(root: string): Promise<SourceFile[]> {
     if (out.length >= MAX_FILES || bytes >= MAX_BYTES) return;
     let st;
     try {
-      st = await fs.stat(p);
+      // The root itself may be a link the user set up; anything inside it that is a link is not followed (it could lead out of a repository).
+      st = depth === 0 ? await fs.stat(p) : await fs.lstat(p);
     } catch {
       return;
     }
+    if (st.isSymbolicLink()) return;
     if (st.isFile()) {
       const lang = langOf(p);
       if (!lang || /\.(min\.js|map)$/.test(p) || st.size > 2 * 1024 * 1024) return;
@@ -129,6 +132,17 @@ async function pypiCandidates(home: string, name: string): Promise<{ dir: string
 
 const INTERPRETERS = /^(node|nodejs|bun|deno|tsx|ts-node|python3?|python3\.\d+|uv|pipenv)$/;
 
+/** Is `target` the folder `root` itself or something inside it, once symlinks are resolved? A link that leads out of `root` does not count. */
+export async function insideDir(root: string, target: string): Promise<string | undefined> {
+  try {
+    const [r, t] = await Promise.all([fs.realpath(root), fs.realpath(target)]);
+    const rel = path.relative(r, t);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)) ? t : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Where the code an MCP server runs lives on disk, if we can tell. */
 export async function locateSource(col: Collector, a: Asset): Promise<string | undefined> {
   const m = a.mcp;
@@ -143,22 +157,36 @@ export async function locateSource(col: Collector, a: Asset): Promise<string | u
     return (exact ?? found.sort((x, y) => compareVersions(y.version, x.version))[0]).dir;
   }
   const parent = a.occurrences.map((o) => (o.via ? col.assets.get(o.via) : undefined)).find((x): x is Asset => !!x);
+  // A server defined by a repository (project .mcp.json, or a plugin it enables) runs from that repository.
+  const project = a.occurrences.find((o) => (o.scope === 'project' || o.scope === 'local') && o.project)?.project;
   const vars = (s: string) =>
     s
       .replace(/\$\{?CLAUDE_PLUGIN_ROOT\}?/g, parent && parent.path ? parent.path : '\0')
+      .replace(/\$\{(?:workspaceFolder|workspaceRoot|CLAUDE_PROJECT_DIR)\}|\$CLAUDE_PROJECT_DIR\b/g, project ?? '\0')
       .replace(/\$\{?HOME\}?|^~(?=\/)/g, home);
   const bin = path.basename(m.command);
   const candidates = INTERPRETERS.test(bin) ? (m.args ?? []).filter((x) => !x.startsWith('-')) : [m.command];
   for (const c of candidates.slice(0, 3)) {
-    const p = vars(c);
-    if (p.includes('\0') || !path.isAbsolute(p)) continue;
+    let p = vars(c);
+    if (p.includes('\0')) continue;
+    // A relative path is relative to the repository the server comes from, and must stay inside it.
+    const fromProject = !!project && (!path.isAbsolute(p) || p === project || p.startsWith(project + path.sep));
+    if (!path.isAbsolute(p)) {
+      if (!project || !/[\\/]|\.\w+$/.test(p)) continue;
+      p = path.resolve(project, p);
+    }
+    if (fromProject) {
+      if (!(await insideDir(project!, p))) continue;
+    }
     try {
       const st = await fs.stat(p);
       if (st.isFile() && langOf(p)) {
         // A script inside a package folder: read the folder so helpers are found too.
         const dir = path.dirname(p);
         const base = path.basename(dir);
-        return ['dist', 'build', 'lib', 'src', 'server', 'bin'].includes(base) ? path.dirname(dir) : dir;
+        const up = ['dist', 'build', 'lib', 'src', 'server', 'bin'].includes(base) ? path.dirname(dir) : dir;
+        // Never read further up than the repository itself.
+        return fromProject && !(await insideDir(project!, up)) ? dir : up;
       }
       if (st.isDirectory()) return p;
     } catch {
@@ -174,6 +202,8 @@ export async function locateSource(col: Collector, a: Asset): Promise<string | u
 interface FoundTool {
   name: string;
   description?: string;
+  /** Parameters of the input schema as far as the source shows them. */
+  params?: ToolParam[];
   body: string;
   file: string;
   line: number;
@@ -202,7 +232,7 @@ function jsTools(src: SourceFile): FoundTool[] {
       description = stringExpr(region.match(/\bdescription\s*:\s*([\s\S]{0,2000})/)?.[1] ?? '');
     }
     if (!name || !/^[\w.:-]{1,80}$/.test(name)) continue;
-    out.push({ name, description, body: region, file: src.file, line: lineAt(text, m.index!), lang: 'js' });
+    out.push({ name, description, params: jsParams(region), body: region, file: src.file, line: lineAt(text, m.index!), lang: 'js' });
   }
   // Low-level servers: tool objects listed for tools/list, handled in a switch or if-chain.
   if (/ListToolsRequestSchema|tools\/list/.test(text)) {
@@ -226,7 +256,9 @@ function jsTools(src: SourceFile): FoundTool[] {
           if (close > 0) body = text.slice(open, close);
         }
       }
-      out.push({ name, description, body, file: src.file, line: lineAt(text, m.index!), lang: 'js' });
+      const close = matchBracket(text, m.index!);
+      const params = close > 0 ? jsParams(text.slice(m.index!, close)) : [];
+      out.push({ name, description, params, body, file: src.file, line: lineAt(text, m.index!), lang: 'js' });
     }
   }
   return out;
@@ -242,14 +274,16 @@ function pyTools(src: SourceFile): FoundTool[] {
     const body = pyBlock(text, m.index! + m[0].lastIndexOf('def'));
     const descArg = args.match(/description\s*=\s*([\s\S]+)/)?.[1];
     const docstring = body.replace(/^[\s\S]*?\)\s*(->[^:]+)?:\s*\n/, '').match(/^\s*[rbuf]{0,2}("""|''')([\s\S]*?)\1/)?.[2]?.trim();
-    out.push({ name, description: (descArg && stringExpr(descArg)) ?? docstring, body, file: src.file, line: lineAt(text, m.index!), lang: 'py' });
+    out.push({ name, description: (descArg && stringExpr(descArg)) ?? docstring, params: pyParams(body, text), body, file: src.file, line: lineAt(text, m.index!), lang: 'py' });
   }
   // Low-level: types.Tool(name="x", description="…") + `if name == "x":` in call_tool
   for (const m of text.matchAll(/\bTool\s*\(\s*name\s*=\s*["']([\w.:-]+)["']\s*,\s*description\s*=\s*([\s\S]{0,3000})/g)) {
     const name = m[1];
     if (out.some((t) => t.name === name)) continue;
     const ifm = new RegExp(`(?:if|elif)\\s+\\w+\\s*==\\s*["']${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']\\s*:`).exec(text);
-    out.push({ name, description: stringExpr(m[2]), body: ifm ? pyBlock(text, ifm.index) : '', file: src.file, line: lineAt(text, m.index!), lang: 'py' });
+    const open = m.index! + m[0].indexOf('(');
+    const close = matchBracket(text, open);
+    out.push({ name, description: stringExpr(m[2]), params: pyParams('', text, close > 0 ? text.slice(open, close) : ''), body: ifm ? pyBlock(text, ifm.index) : '', file: src.file, line: lineAt(text, m.index!), lang: 'py' });
   }
   return out;
 }
@@ -424,7 +458,7 @@ export async function analyzeTools(col: Collector, f: Findings, tilde: (p: strin
         reasons,
       };
       if (b.envAll) behavior.envVars.unshift('(all variables)');
-      merged.push({ name: t.name, description, behavior });
+      merged.push({ name: t.name, description, ...(t.params?.length ? { params: t.params } : {}), behavior });
       if (severity) {
         f.add('TOOL-BEHAVIOR-MISMATCH', severity, {
           asset: a,

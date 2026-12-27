@@ -57,8 +57,19 @@ export interface PackageRef {
 export interface DeclaredTool {
   name: string;
   description?: string;
+  /** Parameters from the tool's input schema (names, descriptions, defaults, allowed values). Text the model reads, so it is checked like the description. */
+  params?: ToolParam[];
   /** What the tool's code does, read statically from the server's source (see analysis/tools.ts). */
   behavior?: ToolBehavior;
+}
+
+/** One parameter of a tool's input schema, as far as it could be read. Values are redacted and shortened. */
+export interface ToolParam {
+  name: string;
+  description?: string;
+  default?: string;
+  /** Allowed values (enum / literal choices). */
+  enum?: string[];
 }
 
 /** Static read of one tool's handler code compared against its name and description. */

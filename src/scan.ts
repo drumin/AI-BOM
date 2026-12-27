@@ -2,7 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promises as fs, realpathSync } from 'node:fs';
 import { Collector, defaultContext, type ScanContext } from './collector.js';
-import { Findings, rollupRisk, runChecks } from './checks/index.js';
+import { Findings, rollupRisk, runChecks, toolPoisoning } from './checks/index.js';
 import { analyzeTools } from './analysis/tools.js';
 import { addAutoCommands, explainHooks, scanTelemetry } from './analysis/hooks.js';
 import { analyzeReach } from './analysis/reach.js';
@@ -240,11 +240,15 @@ export async function scan(opts: ScanOptions = {}): Promise<Inventory> {
     a.mcp.live = { at: r.at, sandbox: r.sandbox, ok: r.ok, error: r.error, tools: r.tools.length, liveOnly: r.liveOnly, changedDescriptions: r.changedDescriptions, networkAttempts: r.networkAttempts };
     const known = new Set((a.mcp.tools ?? []).map((t) => t.name));
     const hadStatic = known.size > 0;
-    for (const t of r.tools) if (!known.has(t.name)) (a.mcp.tools ??= []).push({ name: t.name, description: t.description });
+    for (const t of r.tools) if (!known.has(t.name)) (a.mcp.tools ??= []).push({ name: t.name, description: t.description, ...(t.params?.length ? { params: t.params } : {}) });
     const loc = a.occurrences[0]?.source;
     if (hadStatic && r.liveOnly.length) f.add('LIVE-HIDDEN-TOOLS', 'medium', { asset: a, location: loc, evidence: r.liveOnly.slice(0, 8).join(', ') });
     if (r.changedDescriptions.length) f.add('LIVE-DYNAMIC-DESCRIPTIONS', 'medium', { asset: a, location: loc, evidence: r.changedDescriptions.slice(0, 8).join(', ') });
-    for (const n of r.tools.filter((t) => ((r as { poisoned?: string[] }).poisoned ?? []).includes(t.name))) f.add('MCP-TOOL-POISONING', 'high', { asset: a, location: loc, evidence: `${n.name}: ${(n.description ?? '').slice(0, 160)}`, detail: 'Seen in the live, sandboxed run.' });
+    for (const t of r.tools) {
+      for (const p of toolPoisoning(t)) {
+        f.add('MCP-TOOL-POISONING', 'high', { asset: a, location: loc, evidence: p.evidence, detail: `${p.detail ? `${p.detail} ` : ''}Seen in the live, sandboxed run.`, title: p.param ? `${a.name} → ${t.name}: hidden instructions in the parameter "${redactText(p.param).slice(0, 60)}"` : undefined });
+      }
+    }
     if (r.networkAttempts.length) f.add('LIVE-NETWORK-AT-START', 'medium', { asset: a, location: loc, evidence: r.networkAttempts[0] });
   }
   // Dependencies of servers whose code is on disk: exactly what runs.

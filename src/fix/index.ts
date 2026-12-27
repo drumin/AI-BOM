@@ -5,7 +5,7 @@ import type { Asset, Finding, FixKind, Inventory, Occurrence } from '../types.js
 import { normalizeMcpEntry } from '../mcp.js';
 import { pinnedArgs, upgradeTarget } from '../vulns/fix.js';
 import { compareVersions } from '../vulns/semver.js';
-import { classifySecret } from '../util/secrets.js';
+import { classifySecret, redactText } from '../util/secrets.js';
 import { atRestKind, holdsSecret } from '../analysis/atrest.js';
 import { approvalSettings } from '../scanners/approvals.js';
 import { dataDir, readJsonFile, writeAtomic, writeJsonFile } from '../util/store.js';
@@ -25,6 +25,10 @@ import { ensureLauncher, LAUNCHER_NAME, launcherPath, serviceName, type SecretSt
  *  - No full copies of config files are kept (they often hold secrets); the
  *    snapshot only has the entries that were changed.
  */
+
+/** Undo needs the removed rule back, so the snapshot keeps it. Said wherever a plan removes a rule that holds a secret. */
+const SNAPSHOT_SECRET_WARNING =
+  'Rotate the credential: it was readable in this file. The snapshot that Undo needs keeps the removed rule, secret included, in ~/.ai-bom/snapshots (owner-only). Once you have rotated the key, run "ai-bom undo --forget <snapshot>" to delete that snapshot (the change then can no longer be undone).';
 
 type Present = { present: true; value: unknown } | { present: false };
 
@@ -306,16 +310,21 @@ async function planSettings(ctx: FixContext, d: Draft, f: Finding) {
       d.ops.push({ type: 'json', file, path: ['permissions', 'allow', i], before: { present: true, value: (allow as string[])[i] }, after: { present: false }, array: true });
       describe(d, file, `Remove allow rule #${i + 1} (it contains a secret; not shown).`);
     }
-    d.warnings.push('Rotate the credential first or afterwards: it was readable in this file. The snapshot Undo needs keeps the removed rules, secret included, in ~/.ai-bom/snapshots (owner-only).');
+    d.warnings.push(SNAPSHOT_SECRET_WARNING);
   } else {
+    // The finding's evidence is the rule as it was shown, with any secret in it masked, so match on the masked form too.
     const rule = f.evidence ?? '';
     const allow = getAt(doc.data, ['permissions', 'allow']);
-    const idx = Array.isArray(allow) ? allow.indexOf(rule) : -1;
+    const idx = Array.isArray(allow) ? allow.findIndex((r) => typeof r === 'string' && (r === rule || redactText(r) === rule)) : -1;
     if (idx < 0) throw new Error(`"${rule}" is no longer in the allow list.`);
-    d.title = `Remove the "${rule}" allow rule`;
+    const actual = (allow as string[])[idx];
+    // Only the masked text is ever shown or logged (the title goes to the snapshot list and the audit log).
+    const shown = redactText(actual);
+    d.title = `Remove the "${shown}" allow rule`;
     d.summary = 'Commands it covered will ask for approval again.';
-    d.ops.push({ type: 'json', file, path: ['permissions', 'allow', idx], before: { present: true, value: rule }, after: { present: false }, array: true });
-    describe(d, file, `Remove "${rule}" from permissions.allow.`);
+    d.ops.push({ type: 'json', file, path: ['permissions', 'allow', idx], before: { present: true, value: actual }, after: { present: false }, array: true });
+    describe(d, file, `Remove "${shown}" from permissions.allow.`);
+    if (holdsSecret(actual)) d.warnings.push(SNAPSHOT_SECRET_WARNING);
   }
   if (!d.ops.length) throw new Error('The setting is already fixed.');
   d.warnings.push(...warnFor(file, ctx.home));
@@ -414,7 +423,7 @@ export async function planFix(ctx: FixContext, target: FixTarget, kind?: FixKind
   for (const op of d.ops) if (op.type === 'move') changes.push({ file: tilde(op.from), description: (d.descriptions.get(op.from) ?? []).join(' ') });
   const key = sha256(JSON.stringify({ k, target, ops: d.ops, fileHashes })).slice(0, 16);
   d.manual = d.manual.map(tilde);
-  return { key, kind: k, title: d.title, summary: d.summary, warnings: [...new Set(d.warnings)], changes, manual: d.manual, ops: d.ops, fileHashes, secrets: d.secrets };
+  return { key, kind: k, title: redactText(d.title), summary: d.summary, warnings: [...new Set(d.warnings)], changes, manual: d.manual, ops: d.ops, fileHashes, secrets: d.secrets };
 }
 
 /** The part of a plan that is safe to show (no ops, no secret values). */
@@ -441,10 +450,31 @@ function applyJsonOps(text: string, ops: Extract<Op, { type: 'json' }>[], _secre
 async function audit(entry: Record<string, unknown>) {
   try {
     await fs.mkdir(dataDir(), { recursive: true, mode: 0o700 });
-    await fs.appendFile(auditFile(), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 });
+    await fs.appendFile(auditFile(), JSON.stringify({ at: new Date().toISOString(), ...entry, ...(typeof entry.title === 'string' ? { title: redactText(entry.title) } : {}) }) + '\n', { mode: 0o600 });
   } catch {
     /* best effort */
   }
+}
+
+/**
+ * Move a file or folder. `rename` cannot cross filesystems (your home and ~/.ai-bom can be on different volumes),
+ * so on EXDEV the item is copied, and only once the copy is whole is the original removed. A copy that fails
+ * part way is deleted again, so a failed move never leaves half of something behind.
+ */
+async function moveItem(from: string, to: string) {
+  try {
+    await fs.rename(from, to);
+    return;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EXDEV') throw e;
+  }
+  try {
+    await fs.cp(from, to, { recursive: true, errorOnExist: true, force: false, preserveTimestamps: true, verbatimSymlinks: true });
+  } catch (e) {
+    await fs.rm(to, { recursive: true, force: true }).catch(() => {});
+    throw e;
+  }
+  await fs.rm(from, { recursive: true, force: true });
 }
 
 async function writeKeepingMode(file: string, text: string) {
@@ -485,13 +515,21 @@ export async function applyFix(ctx: FixContext, target: FixTarget, kind: FixKind
       if (op.type !== 'move') continue;
       const to = path.join(dataDir(), 'quarantine', id, path.basename(op.from));
       await fs.mkdir(path.dirname(to), { recursive: true, mode: 0o700 });
-      await fs.rename(op.from, to);
+      try {
+        await moveItem(op.from, to);
+      } catch (e) {
+        await fs.rmdir(path.dirname(to)).catch(() => {}); // no empty quarantine/<id> left behind
+        throw e;
+      }
       op.to = to;
       moved.push({ from: op.from, to });
     }
   } catch (e) {
     // Roll back whatever was done, newest first.
-    for (const m of moved.reverse()) await fs.rename(m.to, m.from).catch(() => {});
+    for (const m of moved.reverse()) {
+      await moveItem(m.to, m.from).catch(() => {});
+      await fs.rmdir(path.dirname(m.to)).catch(() => {});
+    }
     for (const w of written.reverse()) await writeKeepingMode(w.file, w.original).catch(() => {});
     for (const s of stored) await ctx.secretStore!.remove(s).catch(() => {});
     throw e;
@@ -563,7 +601,13 @@ export async function undoFix(id: string, store?: SecretStore, force = false): P
   }
   if (conflicts.length && !force) throw new ConflictError(`Cannot undo safely:\n  ${conflicts.join('\n  ')}\nRe-run with --force to overwrite.`);
 
-  for (const op of [...snap.ops].reverse()) if (op.type === 'move' && op.to) await fs.rename(op.to, op.from);
+  for (const op of [...snap.ops].reverse()) {
+    if (op.type !== 'move' || !op.to) continue;
+    // The folder it came from may be gone by now (a project deleted, a skills folder cleaned up).
+    await fs.mkdir(path.dirname(op.from), { recursive: true });
+    await moveItem(op.to, op.from);
+    await fs.rmdir(path.dirname(op.to)).catch(() => {});
+  }
   for (const [f, ops] of groupJson(snap.ops)) {
     let text = docs.get(f)!.text;
     // Untouched since the fix: put the original bytes back, formatting and all.
@@ -596,6 +640,22 @@ export async function undoFix(id: string, store?: SecretStore, force = false): P
   snap.undoneAt = new Date().toISOString();
   await writeJsonFile(file, snap);
   await audit({ action: 'undo', id, title: snap.title, files: snap.files });
+  return snap;
+}
+
+/**
+ * Delete a snapshot, for when it holds something the user no longer wants kept (a removed approval rule with a key
+ * in it, after the key is rotated). Only snapshots made of plain file edits qualify: one that moved a file into
+ * quarantine or stored a secret in the keychain still needs its record to be undone.
+ */
+export async function forgetSnapshot(id: string): Promise<Snapshot> {
+  if (!/^[\w-]{1,64}$/.test(id)) throw new Error('Invalid snapshot id');
+  const dir = path.join(snapshotsDir(), id);
+  const snap = await readJsonFile<Snapshot>(path.join(dir, 'manifest.json'));
+  if (!snap) throw new Error(`No snapshot ${id}`);
+  if (snap.ops.some((o) => o.type !== 'json')) throw new Error('This change moved a file or used the keychain, so its snapshot is still needed to undo it. Undo it first.');
+  await fs.rm(dir, { recursive: true, force: true });
+  await audit({ action: 'forget', id, title: redactText(snap.title) });
   return snap;
 }
 

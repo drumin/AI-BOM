@@ -4,7 +4,7 @@ import readline from 'node:readline/promises';
 import { promises as fs } from 'node:fs';
 import type { Asset, FixKind, Inventory, Severity } from './types.js';
 import { scan, type ScanOptions } from './scan.js';
-import { applyFix, FIX_LABEL, listSnapshots, planFix, publicPlan, undoFix, type FixContext } from './fix/index.js';
+import { applyFix, FIX_LABEL, forgetSnapshot, listSnapshots, planFix, publicPlan, undoFix, type FixContext } from './fix/index.js';
 import { defaultSecretStore } from './fix/keychain.js';
 import { clearTriage, defaultTriageFile, loadTriage, setTriage } from './triage.js';
 import { preflight, hookMessage, verdictOf } from './preflight.js';
@@ -92,7 +92,12 @@ export async function fixCommand(args: string[], opts: ScanOptions, v: { kind?: 
   console.log(green(`\nDone.`) + ` Undo any time with: ${bold(`ai-bom undo ${snap.id}`)}`);
 }
 
-export async function undoCommand(args: string[], v: { force?: boolean }) {
+export async function undoCommand(args: string[], v: { force?: boolean; forget?: boolean }) {
+  if (v.forget) {
+    if (!args[0]) return console.log('Name the snapshot to delete: ai-bom undo --forget <snapshot> (see ai-bom snapshots).');
+    const s = await forgetSnapshot(args[0]);
+    return console.log(`${green('Deleted the snapshot of:')} ${s.title}\nIt held the rule(s) you removed, secret included. That change can no longer be undone from ai-bom.`);
+  }
   const list = await listSnapshots();
   const id = args[0] ?? list.find((s) => s.status === 'applied')?.id;
   if (!id) return console.log('Nothing to undo.');

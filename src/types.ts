@@ -200,7 +200,7 @@ export interface ModelDetails {
 export interface ApiKeyDetails {
   provider: string;
   variable: string;
-  /** Masked value, e.g. "sk-p…<redacted:51 chars>". */
+  /** Always "<redacted>": nothing of the value (not its first characters or its length) is kept. */
   masked: string;
   /** For .env files in a git project: whether git ignores the file. */
   gitignored?: boolean;
@@ -507,8 +507,8 @@ export interface Inventory {
   feed?: { generatedAt: string; advisories: number; verified: boolean };
   /** What this scan did not look at, so a clean result is not mistaken for a complete one. */
   coverage?: { gaps: { what: string; why: string }[] };
-  /** Approved-state tracking summary (trust-on-first-use pins; see `ai-bom pin`). */
   /** Secrets that sit in transcripts, shell history and approval rules: counts and paths only, never values. */
-  secretsAtRest?: { scanned: number; skipped: number; files: { file: string; store: string; secrets: number; occurrences: number; kinds: Record<string, number> }[] };
+  secretsAtRest?: { scanned: number; skipped: number; /** Agents with more transcripts than were listed (only the newest were read). */ capped?: Record<string, number>; /** Files holding secrets that are in the findings but not in `files` (the list is cut at 200). */ omitted?: number; files: { file: string; store: string; secrets: number; occurrences: number; kinds: Record<string, number> }[] };
+  /** Approved-state tracking summary (trust-on-first-use pins; see `ai-bom pin`). */
   approvals?: { tracked: number; changed: number; untracked: number; adopted: number; note?: string; /** The approved-state file could not be read; nothing was adopted or compared. */ error?: string };
 }

@@ -114,12 +114,37 @@ export function lineDiff(before: string, after: string, context = 2): string {
   return lines.map((l) => (l.length > 400 ? `${l.slice(0, 399)}…` : l)).slice(0, 120).join('\n');
 }
 
-/** Redact `"KEY": "value"` pairs whose value is a literal secret, plus known token formats. */
+/**
+ * Redact one line of JSON. Every string on the line is decoded first (`\"` and `\\` are escapes, not text), judged
+ * and masked as the text it holds, then encoded again. Matching on the raw line is not enough: a rule such as
+ * `Bash(API_TOKEN=\"…\" curl …)` carries its secret between escaped quotes, and `"KEY": "value"` pairs need the
+ * decoded value to be judged. A line that is not JSON (a diff marker, a cut-off line) gets the plain text pass.
+ */
 export function redactLine(line: string): string {
-  const pairs = line.replace(/"([^"\\]{1,100})"(\s*:\s*)"((?:[^"\\]|\\.)*)"/g, (m, k: string, sep: string, v: string) =>
-    classifySecret(k, v) ? `"${k}"${sep}"${maskValue(v)}"` : m,
-  );
-  return redactCommands(redactText(pairs));
+  const mask = (raw: string): string => {
+    let text: string;
+    try {
+      text = JSON.parse(`"${raw}"`) as string;
+    } catch {
+      return raw;
+    }
+    const masked = redactText(text);
+    return masked === text ? raw : JSON.stringify(masked).slice(1, -1);
+  };
+  // `"key": "value"` pairs first, so the key can say the value is a secret even if the value alone does not look like one.
+  const pairs = line.replace(/"([^"\\]{1,100})"(\s*:\s*)"((?:[^"\\]|\\.)*)"/g, (m, k: string, sep: string, v: string) => {
+    let value: string;
+    try {
+      value = JSON.parse(`"${v}"`) as string;
+    } catch {
+      return m;
+    }
+    return classifySecret(k, value) ? `"${k}"${sep}"${maskValue(value)}"` : m;
+  });
+  // Then every string literal on its own (array elements such as permission rules included).
+  const strings = pairs.replace(/"((?:[^"\\]|\\.)*)"/g, (_m, raw: string) => `"${mask(raw)}"`);
+  // Finally the line as plain text, for what is not inside a JSON string.
+  return redactCommands(redactText(strings));
 }
 
 /**

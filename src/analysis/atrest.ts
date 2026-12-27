@@ -45,6 +45,8 @@ export interface AtRestResult {
   bytes: number;
   /** Files left unread because the byte or time budget ran out. */
   skipped: number;
+  /** Agents with more transcripts than the listing limit: only the newest were looked at. Counts per agent. */
+  capped: Record<string, number>;
 }
 
 export interface AtRestOptions {
@@ -73,8 +75,12 @@ const LABEL: Record<AtRestStore, string> = {
 const WINDOW = 1 << 20;
 /** Longer than any credential we look for, so one that straddles two windows is seen whole. */
 const OVERLAP = 4096;
+/** Matching runs on pieces this size (cut at whitespace), with the clock checked between pieces, so one hostile line cannot hold up a scan. */
+const CHUNK = 64 * 1024;
 const MAX_DISTINCT = 5000;
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
+/** Most transcripts listed per agent. Past this the newest are read and the rest are reported as not looked at. */
+const MAX_LISTED = 5000;
 
 /* ---------------- Matching ---------------- */
 
@@ -100,6 +106,42 @@ function matchesIn(text: string, mode: Mode): TokenMatch[] {
   return mode === 'commands' ? allSecretMatches(text) : tokenMatches(text);
 }
 
+/**
+ * Undo the JSON escapes that hide where a secret starts: `\n`, `\t`, `\r`, `\"` and `\\` become a space (or the
+ * plain character), keeping the text the same length so positions still line up. Without it a key right after a
+ * line break in a transcript (`"aws:\nAKIA…"`) is glued to the letter `n` and no pattern sees where it starts.
+ */
+export function unescapeJsonText(text: string): string {
+  if (!text.includes('\\')) return text;
+  return text.replace(/\\(u00(?:0[9adAD]|22)|["\\ntr])/g, (m, e: string) => (e === '"' ? ' "' : e === '\\' ? ' \\' : ' '.repeat(m.length)));
+}
+
+/**
+ * Match `text` piece by piece. Each piece is at most `CHUNK` long (cut at the last whitespace near its end) and is
+ * read with `OVERLAP` characters on either side, so a credential is seen whole and is counted in the piece where it
+ * starts. Stops early when `until()` says time is up. Calls `found(match, indexInText)`. Returns false if it stopped early.
+ */
+export function matchInChunks(text: string, mode: Mode, until: () => boolean, found: (m: TokenMatch, at: number) => void): boolean {
+  let from = 0;
+  while (from < text.length) {
+    if (until()) return false;
+    let to = Math.min(text.length, from + CHUNK);
+    if (to < text.length) {
+      let cut = to;
+      while (cut > to - OVERLAP && cut > from + 1 && !/\s/.test(text[cut - 1])) cut--;
+      if (cut > to - OVERLAP && cut > from + 1) to = cut;
+    }
+    const lo = Math.max(0, from - OVERLAP);
+    const hi = Math.min(text.length, to + OVERLAP);
+    for (const m of matchesIn(text.slice(lo, hi), mode)) {
+      const at = lo + m.index;
+      if (at >= from && at < to) found(m, at);
+    }
+    from = to;
+  }
+  return true;
+}
+
 /** Count secrets in a string held in memory (approval rules, tests). */
 export function countSecrets(text: string, mode: Mode = 'commands'): Tally {
   const t = new Tally();
@@ -119,7 +161,7 @@ const noFollow = (FS as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0;
  * where it starts, and each window repeats the tail of the one before, so nothing is missed or counted twice at the
  * seams. Returns undefined when the file is not a plain file (a symlink, a device) or cannot be opened.
  */
-async function scanFile(file: string, mode: Mode, cap: number, until: () => boolean): Promise<{ tally: Tally; read: number; truncated: boolean } | undefined> {
+async function scanFile(file: string, mode: Mode, cap: number, until: () => boolean): Promise<{ tally: Tally; read: number; truncated: boolean; complete: boolean } | undefined> {
   let handle;
   try {
     handle = await fs.open(file, FS.O_RDONLY | noFollow);
@@ -136,26 +178,36 @@ async function scanFile(file: string, mode: Mode, cap: number, until: () => bool
     let carry = '';
     let from = start; // first absolute position this window may claim
     let read = 0;
+    let complete = true;
     while (pos < st.size) {
-      if (until()) break;
+      if (until()) {
+        complete = false;
+        break;
+      }
       const { bytesRead } = await handle.read(buf, 0, Math.min(WINDOW, st.size - pos), pos);
       if (!bytesRead) break;
       read += bytesRead;
-      const text = carry + buf.toString('latin1', 0, bytesRead);
+      const raw = carry + buf.toString('latin1', 0, bytesRead);
+      // Transcripts and prompt history are JSON: see through its escapes.
+      const text = mode === 'tokens' ? unescapeJsonText(raw) : raw;
       const base = pos - carry.length;
       const end = pos + bytesRead;
       const last = end >= st.size;
       const to = last ? Infinity : end - OVERLAP;
-      for (const m of matchesIn(text, mode)) {
-        const at = base + m.index;
+      const whole = matchInChunks(text, mode, until, (m, i) => {
+        const at = base + i;
         if (at >= from && at < to) tally.add(m);
+      });
+      if (!whole) {
+        complete = false;
+        break;
       }
       if (last) break;
       from = to;
-      carry = text.slice(-(OVERLAP + 1));
+      carry = raw.slice(-(OVERLAP + 1));
       pos = end;
     }
-    return { tally, read, truncated: start > 0 };
+    return { tally, read, truncated: start > 0, complete };
   } finally {
     await handle.close().catch(() => {});
   }
@@ -176,6 +228,26 @@ interface Cache {
 }
 
 const isOpen = (mode: number) => (mode & 0o044) !== 0;
+
+/**
+ * Can another user of this computer get to the file? Its own mode says who may read it, but every folder above it
+ * (up to the home folder) must also let others in (the "x" bit), or the file is out of reach whatever its mode.
+ */
+async function othersCanReach(file: string, home: string, cache: Map<string, boolean>): Promise<boolean> {
+  let dir = path.dirname(file);
+  const stop = path.resolve(home);
+  while (dir.startsWith(stop + path.sep) || dir === stop) {
+    let ok = cache.get(dir);
+    if (ok === undefined) {
+      ok = await fs.stat(dir).then((s) => (s.mode & 0o001) !== 0, () => false);
+      cache.set(dir, ok);
+    }
+    if (!ok) return false;
+    if (dir === stop) break;
+    dir = path.dirname(dir);
+  }
+  return true;
+}
 
 export interface AtRestInput {
   home: string;
@@ -205,14 +277,22 @@ export async function scanSecretsAtRest(input: AtRestInput, opts: AtRestOptions 
   const cache: Cache = { version: CACHE_VERSION, cap, files: {} };
   const old = opts.cacheFile ? await readJsonFile<Cache>(opts.cacheFile) : undefined;
   const prior = old?.version === CACHE_VERSION && old.cap === cap && old.files && typeof old.files === 'object' ? old.files : {};
-  const result: AtRestResult = { files: [], scanned: 0, bytes: 0, skipped: 0 };
+  const result: AtRestResult = { files: [], scanned: 0, bytes: 0, skipped: 0, capped: {} };
+  const dirOpen = new Map<string, boolean>();
 
   const todo: { file: string; store: AtRestStore; mode: Mode }[] = [];
   for (const f of historyFiles(input)) todo.push({ file: f, store: 'shell-history', mode: 'commands' });
   for (const f of [path.join(input.claudeDir, 'history.jsonl'), path.join(input.home, '.codex', 'history.jsonl')]) todo.push({ file: f, store: 'prompt-history', mode: 'tokens' });
   // Newest first within each agent; days is huge on purpose: an old transcript holds its secrets just as well.
-  for (const s of await logSources({ claudeDir: input.claudeDir, home: input.home }, { days: 36_500, maxFiles: 5000, maxFileBytes: Number.MAX_SAFE_INTEGER })) {
-    for (const f of s.files) todo.push({ file: f, store: s.agent, mode: 'tokens' });
+  // The agents take turns (one file each, newest first), so a large archive from one cannot use up the byte and time
+  // budget before the others are looked at.
+  const sources = await logSources({ claudeDir: input.claudeDir, home: input.home }, { days: 36_500, maxFiles: MAX_LISTED + 1, maxFileBytes: Number.MAX_SAFE_INTEGER });
+  const queues = sources.map((s) => {
+    if (s.files.length > MAX_LISTED) result.capped[s.agent] = (result.capped[s.agent] ?? 0) + 1;
+    return { agent: s.agent, files: s.files.slice(0, MAX_LISTED) };
+  });
+  for (let i = 0; queues.some((q) => i < q.files.length); i++) {
+    for (const q of queues) if (i < q.files.length) todo.push({ file: q.files[i], store: q.agent, mode: 'tokens' });
   }
 
   for (const t of todo) {
@@ -237,13 +317,13 @@ export async function scanSecretsAtRest(input: AtRestInput, opts: AtRestOptions 
       result.bytes += r.read;
       entry = { size: st.size, mtimeMs: st.mtimeMs, secrets: r.tally.seen.size, occurrences: r.tally.occurrences, kinds: r.tally.kinds(), truncated: r.truncated || undefined };
       // A read cut short by the budget must not be remembered as "clean".
-      if (until() && r.read < Math.min(cap, st.size)) {
+      if (!r.complete) {
         result.skipped++;
         if (!entry.secrets) continue;
       } else cache.files[t.file] = entry;
     } else cache.files[t.file] = entry;
     if (entry.secrets) {
-      result.files.push({ file: t.file, store: t.store, secrets: entry.secrets, occurrences: entry.occurrences, kinds: entry.kinds, othersCanRead: input.platform !== 'win32' && isOpen(st.mode), truncated: entry.truncated });
+      result.files.push({ file: t.file, store: t.store, secrets: entry.secrets, occurrences: entry.occurrences, kinds: entry.kinds, othersCanRead: input.platform !== 'win32' && isOpen(st.mode) && (await othersCanReach(t.file, input.home, dirOpen)), truncated: entry.truncated });
     }
   }
 
@@ -332,6 +412,8 @@ export function atRestSummary(r: AtRestResult) {
   return {
     scanned: r.scanned,
     skipped: r.skipped,
+    capped: r.capped,
+    omitted: Math.max(0, r.files.length - 200),
     files: r.files.slice(0, 200).map((x) => ({ file: x.file, store: x.store, secrets: x.secrets, occurrences: x.occurrences, kinds: x.kinds })),
   };
 }

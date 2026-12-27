@@ -41,6 +41,7 @@ Usage:
   ai-bom fix                   List findings with an automatic, reversible fix
   ai-bom fix <id|name>         Preview a fix, confirm, apply (--kind <fix>, --dry-run, --yes)
   ai-bom undo [snapshot]       Undo the last (or a given) change made by ai-bom (--force)
+  ai-bom undo --forget <snap>  Delete a snapshot that holds a removed secret, once you have rotated the key (it can then not be undone)
   ai-bom snapshots             List changes made by ai-bom
   ai-bom triage [list]         Muted findings
   ai-bom triage accept <id> --reason "…"      Accept a risk
@@ -169,6 +170,7 @@ async function main() {
       yes: { type: 'boolean', short: 'y' },
       'dry-run': { type: 'boolean' },
       force: { type: 'boolean' },
+      forget: { type: 'boolean' },
       reason: { type: 'string' },
       local: { type: 'boolean' },
       model: { type: 'string' },

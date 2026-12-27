@@ -118,16 +118,12 @@ export function reachOf(a: Asset, home: string): Reach | undefined {
  */
 const BUILTIN: Partial<Record<ClientId, { web?: string; shell?: string }>> = {
   'claude-code': { web: 'WebFetch / WebSearch', shell: 'Bash' },
-  codex: { web: 'web search', shell: 'shell' },
+  // Codex's web search is hosted by OpenAI (cached results by default) and is not gated by approvals, so only its shell counts.
+  codex: { shell: 'shell' },
   'gemini-cli': { web: 'web_fetch / google_web_search', shell: 'run_shell_command' },
   vscode: { web: 'fetch', shell: 'terminal' },
-  cursor: { web: 'web search', shell: 'terminal' },
-  windsurf: { web: 'web search', shell: 'terminal' },
-  cline: { web: 'browser_action', shell: 'execute_command' },
-  'roo-code': { web: 'browser_action', shell: 'execute_command' },
-  'kilo-code': { web: 'browser_action', shell: 'execute_command' },
-  opencode: { web: 'webfetch', shell: 'bash' },
-  'copilot-cli': { web: 'web_fetch', shell: 'shell' },
+  // Only clients whose approval settings AI-BOM reads can have these legs (settings: Claude Code; approvals: Codex, Gemini CLI,
+  // VS Code). Cursor, Windsurf, Cline & co keep theirs in app state, so they were removed rather than left unreachable.
 };
 
 /** Claude Code allow rules that pre-approve a whole built-in tool. */
@@ -148,23 +144,31 @@ export function analyzeReach(col: Collector, f: Findings): void {
     if (r) a.reach = r;
   }
 
-  // Agents that run without approval prompts make every combination worse.
-  const bypass = new Set<ClientId>();
-  const preApproved = new Map<ClientId, Set<'web' | 'shell'>>();
+  // Agents that run without approval prompts make every combination worse. Everything is keyed by client and project:
+  // a setting in one project's folder applies to that project only, never to the same client's user-level setup.
+  const at = (client: ClientId, scope: string, project?: string) => `${client}|${scope === 'project' || scope === 'local' ? project ?? '' : ''}`;
+  const bypass = new Set<string>();
+  const preApproved = new Map<string, Set<'web' | 'shell'>>();
+  const grant = (key: string, g: 'web' | 'shell') => preApproved.set(key, (preApproved.get(key) ?? new Set()).add(g));
   for (const d of col.settings) {
+    const key = at(d.client, d.scope, d.project);
     const perms = isObject(d.data.permissions) ? d.data.permissions : undefined;
-    if (perms?.defaultMode === 'bypassPermissions' || d.data.skipDangerousModePermissionPrompt === true) bypass.add(d.client);
+    if (perms?.defaultMode === 'bypassPermissions' || d.data.skipDangerousModePermissionPrompt === true) bypass.add(key);
     for (const rule of asStringArray(perms?.allow) ?? []) {
       const r = rule.replace(/\s+/g, '');
-      if (ALLOW_WEB.test(r)) preApproved.set(d.client, (preApproved.get(d.client) ?? new Set()).add('web'));
-      if (ALLOW_SHELL.test(r)) preApproved.set(d.client, (preApproved.get(d.client) ?? new Set()).add('shell'));
+      if (ALLOW_WEB.test(r)) grant(key, 'web');
+      if (ALLOW_SHELL.test(r)) grant(key, 'shell');
     }
   }
-  // Codex, Gemini CLI and VS Code settings that switch prompts off (scanners/approvals.ts). One set in a project applies to that project.
+  // Codex, Gemini CLI and VS Code settings that switch prompts off (scanners/approvals.ts).
   const noPromptsAt = new Set<string>();
+  const sandboxedAt = new Set<string>();
   for (const a of col.approvals) {
-    if (a.noPrompts) noPromptsAt.add(`${a.client}|${a.scope === 'project' ? a.project ?? '' : ''}`);
-    for (const g of a.grants) preApproved.set(a.client, (preApproved.get(a.client) ?? new Set()).add(g));
+    const key = at(a.client, a.scope, a.project);
+    if (a.noPrompts) noPromptsAt.add(key);
+    if (a.sandboxed) sandboxedAt.add(key);
+    // Settings that switch every prompt off are handled by noPrompts above; only a narrower grant (one tool on an allow list) counts here.
+    if (!a.noPrompts) for (const g of a.grants) grant(key, g);
   }
 
   // Group what loads together: a client's user-level assets, plus each project's extra ones.
@@ -196,29 +200,40 @@ export function analyzeReach(col: Collector, f: Findings): void {
     const shell = by('shell');
     const where = `${clientName(g.client)}${g.project ? ` (${path.basename(g.project)})` : ''}`;
     const names = (xs: Leg[]) => [...new Set(xs.map((x) => x.name))].slice(0, 4).join(', ');
-    const noPrompts = bypass.has(g.client) || noPromptsAt.has(`${g.client}|`) || (!!g.project && noPromptsAt.has(`${g.client}|${g.project}`));
-    // Built-in tools join as legs once nothing stands in front of them.
-    const grants = preApproved.get(g.client);
+    // User-level settings apply everywhere; a project's own settings add to them inside that project.
+    const keys = [`${g.client}|`, ...(g.project ? [`${g.client}|${g.project}`] : [])];
+    const anyOf = (set: Set<string>) => keys.some((k) => set.has(k));
+    const noPrompts = anyOf(bypass) || anyOf(noPromptsAt);
+    const sandboxed = anyOf(sandboxedAt) && !anyOf(bypass);
+    const grants = new Set(keys.flatMap((k) => [...(preApproved.get(k) ?? [])]));
     const builtin = BUILTIN[g.client];
+    // With prompts off and nothing else granted, the built-in tools only complete a combination the servers already
+    // started (two of the three legs). Otherwise one harmless server would turn "prompts are off" (reported on its own)
+    // into a second, high "lethal trifecta".
+    const started = [priv, untrusted, out].filter((l) => l.length).length >= 2;
+    const open = noPrompts && started;
     let usedBuiltin = false;
-    if (builtin?.web && (noPrompts || grants?.has('web'))) {
+    if (builtin?.web && (open || grants.has('web'))) {
       const leg = { id: `builtin:${g.client}:web`, name: `built-in ${builtin.web}` };
       untrusted.push(leg);
       out.push(leg);
       usedBuiltin = true;
     }
-    if (builtin?.shell && (noPrompts || grants?.has('shell'))) {
+    if (builtin?.shell && (open || grants.has('shell'))) {
       const leg = { id: `builtin:${g.client}:shell`, name: `built-in ${builtin.shell}` };
       shell.push(leg);
       priv.push(leg);
-      out.push(leg);
+      // A sandbox with no network (Codex's default) lets commands read files but not send anything out.
+      if (!sandboxed) out.push(leg);
       usedBuiltin = true;
     }
+    let trifecta = false;
     if (priv.length && untrusted.length && out.length) {
       const legs = new Set([...priv, ...untrusted, ...out].map((a) => a.id));
       const sig = [...legs].sort().join(',');
       if (!flagged.has(`trifecta|${g.client}|${sig}`)) {
         flagged.add(`trifecta|${g.client}|${sig}`);
+        trifecta = true;
         f.add('COMBO-LETHAL-TRIFECTA', noPrompts ? 'high' : 'medium', {
           title: `Lethal trifecta in ${where}`,
           location: [...members][0]?.occurrences[0]?.source,
@@ -228,7 +243,8 @@ export function analyzeReach(col: Collector, f: Findings): void {
         });
       }
     }
-    if ((shell.length || noPrompts) && untrusted.length) {
+    // A trifecta that already counts the built-in shell and the untrusted source says the same thing: keep that one.
+    if ((shell.length || noPrompts) && untrusted.length && !(trifecta && usedBuiltin)) {
       const legs = [...new Set([...shell, ...untrusted].map((a) => a.id))];
       const sig = `shell|${g.client}|${legs.sort().join(',')}`;
       if (!flagged.has(sig)) {

@@ -308,6 +308,9 @@ export async function scan(opts: ScanOptions = {}): Promise<Inventory> {
     const r = await scanSecretsAtRest({ home: ctx.home, claudeDir: ctx.claudeDir, platform: ctx.platform, appSupport: ctx.appSupport, settings: rules }, { cacheFile: opts.atRestCacheFile });
     addAtRestFindings(f, r);
     secretsAtRest = atRestSummary(r);
+    const capped = Object.keys(r.capped);
+    if (capped.length) gaps.push({ what: `Older ${capped.join(', ')} transcripts not checked for secrets`, why: 'There are more than 5,000 of them, so only the newest 5,000 per agent were read.' });
+    if (secretsAtRest!.omitted) gaps.push({ what: `${secretsAtRest!.omitted} more file${secretsAtRest!.omitted === 1 ? '' : 's'} holding secrets`, why: 'The inventory lists the 200 files with the most secrets; findings group the rest. Quarantine or delete old transcripts and scan again to see them.' });
     if (r.skipped) gaps.push({ what: `${r.skipped} transcript or history file${r.skipped === 1 ? '' : 's'} not checked for secrets`, why: 'The size or time limit for this scan was reached. Unchanged files are remembered, so the next scan continues where this one stopped.' });
   }
   analyzeReach(col, f);

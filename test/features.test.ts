@@ -55,7 +55,7 @@ describe('review fixes', () => {
 
   it('flags literal credentials passed as CLI flags', () => {
     const f = findings('search').find((x) => x.ruleId === 'MCP-SECRET');
-    expect(f?.evidence).toMatch(/^--api-key BSAl…<redacted/);
+    expect(f?.evidence).toBe('--api-key <redacted>');
     expect(JSON.stringify(inv)).not.toContain(SECRETS.flag);
   });
 
@@ -312,9 +312,11 @@ describe('blast radius and dangerous combinations', () => {
     const t = inv.findings.find((f) => f.ruleId === 'COMBO-LETHAL-TRIFECTA' && f.title === 'Lethal trifecta in Claude Desktop')!;
     expect(t.evidence).toContain('reads private data: filesystem');
     expect(t.related).toEqual(expect.arrayContaining([byName('filesystem')!.id, byName('github')!.id]));
-    // Claude Code runs with prompts off, so combinations there are high.
-    const cc = inv.findings.find((f) => f.ruleId === 'COMBO-SHELL-UNTRUSTED' && f.title === 'Command execution + untrusted content in Claude Code')!;
+    // Claude Code runs with prompts off, so combinations there are high. Its built-in shell and an untrusted source are
+    // already part of that trifecta, so the same chain is not reported a second time as "command execution + untrusted content".
+    const cc = inv.findings.find((f) => f.ruleId === 'COMBO-LETHAL-TRIFECTA' && f.title === 'Lethal trifecta in Claude Code')!;
     expect(cc.severity).toBe('high');
+    expect(inv.findings.some((f) => f.ruleId === 'COMBO-SHELL-UNTRUSTED' && f.title === 'Command execution + untrusted content in Claude Code')).toBe(false);
   });
 });
 

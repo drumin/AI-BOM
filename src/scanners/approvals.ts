@@ -17,6 +17,11 @@ import type { Scanner } from './index.js';
  *          are documented. The current reference says YOLO "can only be enabled via command line", so `yolo` in a settings
  *          file, a top-level `approvalMode` and `tools.autoAccept` come from older docs and could NOT be confirmed in the
  *          current reference; they are still read, in case the user's version honours them, and findings say so.
+ *          `approval_policy = { granular = { … } }` is NOT flagged: in that form `false` stops a kind of prompt from being
+ *          shown to you and rejects it, which is stricter than asking, not looser (config reference, checked 2026-12-27).
+ *  VS Code `chat.tools.terminal.autoApprove` (a map of command or /regex/ to true/false) and `chat.tools.urls.autoApprove`
+ *          are in the AI settings reference; a catch-all entry that is true approves everything. `chat.defaultConfiguration.mode`
+ *          = "autopilot" is NOT read: it is not in the current reference (autopilot is `chat.permissions.default`, read below).
  *  VS Code `chat.tools.global.autoApprove`, `chat.permissions.default` (default | autoApprove | autopilot),
  *          `chat.defaultConfiguration.approvals` (manual | assisted | allowAll) and `task.allowAutomaticTasks` (on | off)
  *          are documented. `chat.tools.autoApprove` is the pre-1.104 name of the global switch (renamed without
@@ -45,6 +50,8 @@ export interface ApprovalSetting {
   noPrompts: boolean;
   /** Built-in capabilities this pre-approves: reaching the web, running shell commands. */
   grants: ('web' | 'shell')[];
+  /** Commands still run in a sandbox with no network, so approvals being off does not give them a way to send data out. */
+  sandboxed?: boolean;
   /** Where the value lives in a JSON/JSONC file, so a fix can remove it. Absent for TOML. */
   jsonPath?: JsonPath;
 }
@@ -83,7 +90,9 @@ function codexTable(t: Record<string, unknown>, w: Where, profile?: string): App
       detail: `${both ? 'Together with the sandbox being off this is the same as running Codex with --yolo: nothing limits what a prompt-injected page or file can make it do.' : 'Codex runs commands without asking; only its sandbox limits what they can reach.'}${only}`,
       remediation: `In ${file}, set approval_policy = "on-request" (or delete the line) so Codex asks again. AI-BOM does not edit TOML files, so change it by hand.`,
       noPrompts: !profile,
-      grants: profile ? [] : ['web', 'shell'],
+      // Codex's own web search is hosted and is not gated by approvals; only its shell is unlocked.
+      grants: profile ? [] : ['shell'],
+      sandboxed: !profile && !open,
     });
   }
   if (open) {
@@ -188,6 +197,13 @@ function gemini(data: Record<string, unknown>, w: Where): ApprovalSetting[] {
 
 /* ---------------- VS Code (settings.json) ---------------- */
 
+/** `true`, or the object form `{ approve: true }` / `{ approveRequest: true }`. */
+const approves = (v: unknown): boolean => v === true || (isObject(v) && (v.approve === true || v.approveRequest === true));
+// A pattern that matches any command: a regex such as .* or .+ between slashes (with or without ^ and $), or a bare *.
+const TERMINAL_CATCH_ALL = /^(?:\*|\/\^?(?:\.[*+]|\[\\s\\S\][*+])\$?\/[a-z]*)$/;
+/** An address pattern that matches every site. */
+const URL_CATCH_ALL = /^(?:\*{1,2}|\*:\/\/\*(?:\/\*)?|https?:\/\/\*{1,2}(?:\/\*{1,2})?)$/;
+
 function vscode(data: Record<string, unknown>, w: Where): ApprovalSetting[] {
   const out: ApprovalSetting[] = [];
   const user = w.scope === 'user';
@@ -210,6 +226,43 @@ function vscode(data: Record<string, unknown>, w: Where): ApprovalSetting[] {
   const cfg = data['chat.defaultConfiguration'];
   if (isObject(cfg) && cfg.approvals === 'allowAll') {
     bypass('chat.defaultConfiguration.approvals', '"allowAll"', 'New Copilot sessions in VS Code start with every tool approved', 'high', 'Every new session starts in a mode that does not ask before acting.', ['chat.defaultConfiguration', 'approvals']);
+  }
+  // A catch-all in the per-command / per-address lists approves everything, whatever the other entries say.
+  const term = data['chat.tools.terminal.autoApprove'];
+  if (isObject(term)) {
+    for (const [pattern, v] of Object.entries(term)) {
+      if (!TERMINAL_CATCH_ALL.test(pattern.trim()) || !approves(v)) continue;
+      out.push({
+        ...base,
+        ruleId: 'PERM-AGENT-BYPASS',
+        severity: user ? 'high' : 'medium',
+        title: 'VS Code agent mode runs every terminal command without asking',
+        evidence: `chat.tools.terminal.autoApprove: ${JSON.stringify(pattern)} = true`,
+        detail: `The entry matches every command, so the terminal tool never asks (the default list that holds back rm, curl and similar is overridden for anything it also matches).${note}`,
+        remediation: how(`chat.tools.terminal.autoApprove" entry "${pattern}`),
+        noPrompts: false,
+        grants: user ? ['shell'] : [],
+        jsonPath: ['chat.tools.terminal.autoApprove', pattern],
+      });
+    }
+  }
+  const urls = data['chat.tools.urls.autoApprove'];
+  if (isObject(urls)) {
+    for (const [pattern, v] of Object.entries(urls)) {
+      if (!URL_CATCH_ALL.test(pattern.trim()) || !approves(v)) continue;
+      out.push({
+        ...base,
+        ruleId: 'PERM-AGENT-BYPASS',
+        severity: user ? 'medium' : 'low',
+        title: 'VS Code agent mode fetches any web address without asking',
+        evidence: `chat.tools.urls.autoApprove: ${JSON.stringify(pattern)} = true`,
+        detail: `The entry matches every address, so a prompt-injected page can make the agent fetch (and send data to) any site without a prompt.${note}`,
+        remediation: how(`chat.tools.urls.autoApprove" entry "${pattern}`),
+        noPrompts: false,
+        grants: user ? ['web'] : [],
+        jsonPath: ['chat.tools.urls.autoApprove', pattern],
+      });
+    }
   }
   if (data['task.allowAutomaticTasks'] === 'on') {
     out.push({
@@ -246,7 +299,8 @@ async function read(col: Collector, file: string, w: Omit<Where, 'file'>): Promi
   const data = await readConfig(col, file);
   if (!data) return;
   for (const s of approvalSettings(data, { ...w, file })) {
-    if (!col.approvals.some((x) => x.file === s.file && x.evidence === s.evidence && x.ruleId === s.ruleId)) col.approvals.push(s);
+    // The title names a Codex profile, so the same line in a profile and at the top level are two settings.
+    if (!col.approvals.some((x) => x.file === s.file && x.evidence === s.evidence && x.ruleId === s.ruleId && x.title === s.title)) col.approvals.push(s);
   }
 }
 

@@ -215,24 +215,29 @@ describe('approvals off feed the dangerous-combination analysis', () => {
     expect(trifecta(await scanHome(open), 'Codex CLI')?.severity).toBe('medium');
   });
 
-  it('counts built-in web and shell tools as legs once prompts are off, completing a trifecta the MCP servers alone do not', async () => {
-    const fsOnly = { mcpServers: { filesystem: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem@1.0.0', '/Users/alex'] } } };
+  it('counts built-in web and shell tools as legs once prompts are off, completing a combination the MCP servers started', async () => {
+    const docs = { mcpServers: { docs: { command: 'npx', args: ['-y', 'docs-mcp@1.0.0'] } } }; // reads web content and reaches the network
     const asking = tmp();
-    put(asking, '.gemini/settings.json', fsOnly);
-    const quiet = await scanHome(asking);
-    expect(trifecta(quiet, 'Gemini CLI')).toBeUndefined();
+    put(asking, '.gemini/settings.json', docs);
+    expect(trifecta(await scanHome(asking), 'Gemini CLI')).toBeUndefined();
 
     const yolo = tmp();
-    put(yolo, '.gemini/settings.json', { ...fsOnly, general: { defaultApprovalMode: 'yolo' } });
+    put(yolo, '.gemini/settings.json', { ...docs, general: { defaultApprovalMode: 'yolo' } });
     const inv = await scanHome(yolo);
     const t = trifecta(inv, 'Gemini CLI')!;
     expect(t.severity).toBe('high');
-    expect(t.evidence).toContain('built-in web_fetch / google_web_search');
     expect(t.evidence).toContain('built-in run_shell_command');
     expect(t.description).toContain('built-in web and shell tools count as legs');
-    expect(t.related).toEqual([inv.assets.find((a) => a.name === 'filesystem')!.id]); // only real assets are linked
-    const shell = inv.findings.find((f) => f.ruleId === 'COMBO-SHELL-UNTRUSTED' && f.title.endsWith('Gemini CLI'))!;
-    expect(shell.severity).toBe('high');
+    expect(t.related).toEqual([inv.assets.find((a) => a.name === 'docs')!.id]); // only real assets are linked
+    // The shell + untrusted chain is the same chain: reported once, in the trifecta.
+    expect(inv.findings.some((f) => f.ruleId === 'COMBO-SHELL-UNTRUSTED' && f.title.endsWith('Gemini CLI'))).toBe(false);
+
+    // One harmless server and prompts off is PERM-AGENT-BYPASS's finding, not a second, high "trifecta" made of built-in tools.
+    const lone = tmp();
+    put(lone, '.gemini/settings.json', { general: { defaultApprovalMode: 'yolo' }, mcpServers: { filesystem: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem@1.0.0', '/Users/alex'] } } });
+    const loneInv = await scanHome(lone);
+    expect(trifecta(loneInv, 'Gemini CLI')).toBeUndefined();
+    expect(approvals(loneInv).map((f) => f.severity)).toEqual(['high']);
   });
 
   it('counts a pre-approved built-in tool (a Claude Code allow rule) even with prompts on', async () => {
@@ -256,6 +261,9 @@ describe('approvals off feed the dangerous-combination analysis', () => {
     put(other, '.gemini/settings.json', { mcpServers: { docs: { command: 'npx', args: ['-y', 'docs-mcp@1.0.0'] } } });
     const inv = await scanHome(home, { projects: [proj, other] });
     expect(trifecta(inv, 'Gemini CLI (app)')?.severity).toBe('high');
-    expect(trifecta(inv, 'Gemini CLI (other)')).toBeUndefined();
+    // The other project and the user-level setup get no built-in legs from app's setting (the servers alone still make a medium one).
+    expect(trifecta(inv, 'Gemini CLI (other)')?.evidence).not.toContain('built-in');
+    expect(trifecta(inv, 'Gemini CLI (other)')?.severity).not.toBe('high');
+    expect(inv.findings.some((f) => f.title === 'Lethal trifecta in Gemini CLI' || f.title === 'Command execution + untrusted content in Gemini CLI')).toBe(false);
   });
 });

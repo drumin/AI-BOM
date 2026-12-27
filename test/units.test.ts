@@ -52,7 +52,7 @@ describe('secrets', () => {
   it('redacts text, args and urls', () => {
     const tok = 'sk-ant-' + 'a'.repeat(40);
     expect(redactText(`key ${tok}`)).not.toContain(tok);
-    expect(redactArgs(['--api-key', 'plainsecret99'])).toEqual(['--api-key', 'plai…<redacted:13 chars>']);
+    expect(redactArgs(['--api-key', 'plainsecret99'])).toEqual(['--api-key', '<redacted>']);
     expect(redactUrl('https://u:p4ss@x.com/mcp?token=abcdefgh123&q=1')).toBe('https://u:redacted@x.com/mcp?token=redacted&q=1');
   });
 });
